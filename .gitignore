@@ -1,0 +1,7 @@
+.env
+.DS_Store
+.idea/
+.agents/
+**/node_modules/
+**/__pycache__/
+*.py[cod]
