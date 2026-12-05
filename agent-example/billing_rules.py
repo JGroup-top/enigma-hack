@@ -1,0 +1,381 @@
+"""Чистые правила МОТИВ: вход — профиль, выход — события чата. Нет запросов и действий."""
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
+import re
+from urllib.parse import urlsplit
+
+CENT = Decimal("0.01")
+SERVICE_IDS = {5, 113, 1244, 1249, 1740, 2027, 2101, 2102}
+APN = "Проверьте, что мобильные данные включены, выбрана SIM Мотив и в настройках точки доступа указан APN inet.ycc.ru. Затем выключите и снова включите мобильные данные."
+
+
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def records(value):
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def number(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        n = Decimal(str(value).strip().replace(",", "."))
+        return n if n.is_finite() and abs(n) <= Decimal("1000000000") else None
+    except (ValueError, InvalidOperation):
+        return None
+
+
+def rub(value):
+    return f"{value:.2f}".replace(".", ",") + " ₽"
+
+
+def quantity(n):
+    return format(n.normalize(), "f").replace(".", ",")
+
+
+def code(value):
+    v = str(value)
+    return int(v) if v.isascii() and v.isdigit() and len(v) < 10 else None
+
+
+def text(value):
+    # Данные отображаются в интерфейсе; не вставляем из профиля Markdown-ссылки.
+    return re.sub(r"[\[\]<>*\x00-\x1f]", "", str(value)).strip() if value is not None else ""
+
+
+def message(content, buttons=()):
+    return {"type": "message", "text": content, **({"buttons": list(buttons)} if buttons else {})}
+
+
+def card(title, rows, buttons=()):
+    valid = [{"label": label, "value": val} for label, val in rows if val]
+    if not valid:
+        return message("В биллинге нет данных для ответа. Могу передать вопрос оператору.",
+                       [operator("Биллинг не вернул запрошенные данные.")])
+    return {"type": "card", "title": title, "rows": valid,
+            **({"buttons": list(buttons)} if buttons else {})}
+
+
+def operator(summary):
+    return {"kind": "handoff", "label": "Позвать оператора", "summary": summary}
+
+
+def safe_url(value, stand_url=""):
+    """Распознанной моделью ссылки здесь не используются."""
+    if not isinstance(value, str) or not value.startswith(("https://", "http://")):
+        return None
+    try:
+        u = urlsplit(value)
+        stand = urlsplit(stand_url)
+        if u.username or u.password or not (u.hostname or ""):
+            return None
+        if u.scheme == "https" and ((u.hostname or "").endswith(".motivtelecom.ru")
+                                    or u.hostname == "motivtelecom.ru"):
+            return value
+        if stand.netloc and (u.scheme, u.netloc) == (stand.scheme, stand.netloc):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+class Billing:
+    def __init__(self, profile):
+        self.profile = mapping(profile)
+        self.billing = mapping(self.profile.get("billing"))
+        self.roaming = mapping(self.profile.get("roaming"))
+        self.tariff = mapping(self.billing.get("tariff"))
+        self.options = {code(s.get("id")): s for s in records(self.profile.get("available_services"))
+                        if code(s.get("id")) is not None}
+        services = mapping(self.billing.get("services"))
+        self.active = set()
+        self.services_known = isinstance(services.get("service"), list) or isinstance(services.get("ownTariffService"), list)
+        for s in records(services.get("service")) + records(services.get("ownTariffService")):
+            if s.get("is_blocked") not in (True, "true", "1", 1) and code(s.get("id")) is not None:
+                self.active.add(code(s["id"]))
+        self.packs = records(self.billing.get("resourcePack"))
+        volumes = [number(p.get("volume")) for p in self.packs
+                   if str(p.get("unit_name", "")).lower().strip() in {"гб", "gb"}]
+        self.gb = sum(volumes, Decimal(0)) if volumes and all(v is not None for v in volumes) else None
+        amounts = [number(v.get("sum")) for v in records(self.billing.get("balance"))]
+        self.balance = sum(amounts, Decimal(0)) if amounts and all(v is not None for v in amounts) else None
+        self.abon = number(mapping(mapping(self.roaming.get("tariff")).get("constructor")).get("abon"))
+        self.left = number(mapping(self.profile.get("payment_limit")).get("left_rub"))
+        self.date = text(self.tariff.get("nextChargeDate") or mapping(self.tariff.get("tariffPlan")).get("nextChargeDate") or self.roaming.get("charge_date"))
+
+    def diagnosis(self):
+        if self.profile.get("regional_restriction") is True:
+            return "regional"
+        if self.active & {2207, 2208}:
+            return "cooldown"
+        if self.gb == 0:
+            return "unpaid" if code(self.roaming.get("status_id")) == 3 else "empty"
+        if self.balance is not None and self.balance < 0:
+            return "debt"
+        if self.services_known and 1244 not in self.active:
+            return "no_internet"
+        if 2027 in self.active:
+            return "restricted"
+        if self.gb is None or self.balance is None or not self.services_known:
+            return "unknown"
+        return "apn"
+
+    def minimum(self, reason):
+        if self.balance is None:
+            return None
+        if reason == "unpaid" and self.abon is not None and self.abon >= 0:
+            return (self.abon - self.balance + CENT).quantize(CENT, rounding=ROUND_CEILING)
+        if reason == "debt" and self.balance < 0:
+            return (-self.balance + Decimal(10)).quantize(CENT, rounding=ROUND_CEILING)
+        return None
+
+    def topup(self, amount):
+        if amount is None:
+            return "Не могу рассчитать пополнение: в биллинге не хватает данных.", []
+        if amount <= 0:
+            return "Баланс уже покрывает абонплату. Не пополняйте повторно; если пакет не обновился, обратитесь к оператору.", []
+        # Оплата на стенде начинается от одного рубля; минимум и сумма кнопки могут отличаться.
+        payable = max(Decimal(1), amount)
+        if self.left is not None and payable > self.left:
+            return f"Нужно минимум {rub(amount)}. Доступный остаток лимита пополнений: {rub(self.left)}. Не создаю ссылку на сумму выше лимита.", []
+        extra = " Ссылка создаётся минимум на 1,00 ₽." if payable != amount else ""
+        return f"Пополните минимум на **{rub(amount)}**.{extra}", [
+            {"kind": "topup", "label": f"Пополнить на {rub(payable)}", "amount": float(payable)}]
+
+    def service(self, service_id, action, *, observed_charge=False):
+        option = self.options.get(service_id)
+        if not option or action not in ("activate", "deactivate"):
+            return None
+        # Известные интернет-услуги из регламента; для подписки из детализации
+        # нужен подтверждённый код из операции плюс разрешение в профиле.
+        if service_id not in SERVICE_IDS and not (observed_charge and action == "deactivate"):
+            return None
+        if option.get("can_activate" if action == "activate" else "can_deactivate") is not True:
+            return None
+        price = number(option.get("price_rub"))
+        name = text(option.get("name"))
+        if not name or price is None or price < 0:
+            return None
+        verb = "Подключить" if action == "activate" else "Отключить"
+        details = f"«{name}»: {rub(price)}"
+        period, conditions = text(option.get("period")), text(option.get("conditions"))
+        if period:
+            details += f" ({period})"
+        details += f". {conditions}" if conditions else "."
+        return details, {"kind": "service", "label": f"{verb} {name}",
+                         "service_id": service_id, "action": action}
+
+    def offer(self, lead, pairs):
+        options = [v for v in (self.service(i, a) for i, a in pairs) if v]
+        if not options:
+            return message(lead + " В профиле нет доступного действия для этой ситуации.",
+                           [operator(lead)])
+        return message(lead + "\n\n" + "\n".join(desc for desc, _ in options) +
+                       "\n\nУслуга изменится только после подтверждения кодом из SMS.",
+                       [button for _, button in options])
+
+    def internet(self, links=None):
+        reason = self.diagnosis()
+        links = links or {}
+        if reason == "regional":
+            summary = "В регионе действуют «белые списки»: доступны только разрешённые сервисы. Срок снятия ограничения неизвестен."
+            button = [{"kind": "link", "label": "Список доступных сервисов", "url": links["regional"]}] if links.get("regional") else []
+            return message(summary, button + [operator(summary)])
+        if reason == "cooldown":
+            summary = "На SIM действует период охлаждения. Чтобы восстановить доступ, пройдите проверку."
+            button = [{"kind": "link", "label": "Пройти проверку", "url": links["cooldown"]}] if links.get("cooldown") else [operator("Нет ссылки на проверку SIM.")]
+            return message(summary if links.get("cooldown") else summary + " Если есть уведомление Мотив об ограничении, откройте ссылку из него. Выключите Wi-Fi и VPN и используйте мобильную сеть.", button)
+        if reason in ("unpaid", "debt"):
+            body, buttons = self.topup(self.minimum(reason))
+            lead = "Интернет-пакет пуст, абонплата не списалась." if reason == "unpaid" else "Интернет ограничен из-за отрицательного баланса."
+            facts = f" Баланс: {rub(self.balance)}." if self.balance is not None else ""
+            if reason == "unpaid" and self.abon is not None:
+                facts += f" Абонплата: {rub(self.abon)}."
+            after = " После пополнения включите и выключите авиарежим." if reason == "unpaid" and buttons else ""
+            return message(f"{lead}{facts} {body}{after}", buttons or [operator(lead)])
+        if reason == "empty":
+            when = f" до списания {self.date}" if self.date else " до следующего списания"
+            return self.offer(f"Интернет-пакет исчерпан: осталось 0 ГБ. Скорость снижена{when}.",
+                              [(1249, "activate"), (1740, "activate")])
+        if reason == "no_internet":
+            return self.offer("Не подключена услуга «Мобильный интернет».", [(1244, "activate")])
+        if reason == "restricted":
+            return self.offer("Активен «Доступный интернет»: работают только Госуслуги и ВКонтакте.",
+                              [(2027, "deactivate")])
+        if reason == "unknown":
+            return message("В биллинге не хватает данных, чтобы определить причину.", [operator("Неполный профиль для диагностики.")])
+        return message("По биллингу ограничений не найдено. " + APN,
+                       [{"kind": "reply", "label": "Не помогло", "text": "Настройки точки доступа не помогли"}])
+
+    def facts(self, fields):
+        plan = self.tariff.get("tariffPlan")
+        if isinstance(plan, dict):
+            plan = plan.get("name") or plan.get("fullName")
+        rows = []
+        if "tariff" in fields:
+            rows.append(("Тариф", text(plan)))
+            rows.append(("Абонплата", rub(self.abon) if self.abon is not None else ""))
+        if "balance" in fields:
+            rows.append(("Баланс", rub(self.balance) if self.balance is not None else ""))
+        if "date" in fields:
+            rows.append(("Следующее списание", self.date))
+        if "packs" in fields:
+            for p in self.packs:
+                v, cap = number(p.get("volume")), number(p.get("nominal"))
+                unit = text(p.get("unit_name"))
+                if v is not None and unit:
+                    rows.append((unit, f"{quantity(v)} из {quantity(cap)}" if cap is not None else quantity(v)))
+        return card("Данные по номеру", rows)
+
+    def available(self):
+        rows = []
+        for sid in sorted(SERVICE_IDS):
+            for action, label in (("activate", "Можно подключить"), ("deactivate", "Можно отключить")):
+                offer = self.service(sid, action)
+                if offer:
+                    rows.append((label, offer[0]))
+        return card("Доступные услуги", rows)
+
+    def charges(self, question):
+        ops = records(mapping(self.profile.get("detalization")).get("operations"))
+        if not ops:
+            return message("В доступной детализации нет операций, по которым можно объяснить списание.",
+                           [operator("Нет операций в доступной детализации.")])
+        normalized = question.lower().replace("ё", "е")
+        requested_amounts = {number(n) for n in re.findall(
+            r"(?<![\d.])(\d+(?:[,.]\d{1,2})?)\s*(?:₽|руб\w*|р\.)(?!\w)", normalized
+        )}
+        candidates = []
+        for op in ops:
+            amount = number(op.get("price"))
+            if amount is None or amount == 0:
+                continue
+            if requested_amounts and abs(amount) not in requested_amounts:
+                continue
+            sid = code(op.get("service_id"))
+            option = self.options.get(sid, {})
+            label = text(op.get("name") or op.get("title") or op.get("description") or option.get("name"))
+            date = text(op.get("date") or op.get("datetime"))
+            score = 0
+            if label and label.lower().replace("ё", "е") in normalized:
+                score += 2
+            if any(number(n) == abs(amount) for n in re.findall(r"(?<![\d.])\d+(?:[,.]\d{1,2})?(?!\d)", normalized)):
+                score += 1
+            if date and date in question:
+                score += 4
+            if not label:
+                label = {"fee": "Плата", "call": "Звонок", "sms": "SMS"}.get(op.get("type"), "Операция")
+            candidates.append((score, date, label, abs(amount), sid))
+        if not candidates:
+            why = ("Не нашёл в детализации операции на указанную сумму." if requested_amounts
+                   else "В доступной детализации нет сумм списания.")
+            return message(why, [operator(why)])
+        best = max(item[0] for item in candidates)
+        selected = [x for x in candidates if x[0] == best][:5]
+        rows = [(f"{label} · {date}" if date else label, rub(amount)) for _, date, label, amount, _ in selected]
+        choices = {}
+        for _, _, _, _, sid in selected:
+            offer = self.service(sid, "deactivate", observed_charge=True)
+            if offer:
+                choices[sid] = offer
+        if choices:
+            rows.extend(("Отключение", desc) for desc, _ in choices.values())
+        return card("Операции из детализации", rows, [button for _, button in choices.values()])
+
+
+def service_request(bill, message_text):
+    plain = message_text.lower().replace("ё", "е")
+    if re.search(r"\bне\s+(?:надо\s+|нужно\s+)?(?:подключ|отключ|активир|деактив)", plain):
+        return message("Ничего не меняю.")
+    stop = re.search(r"отключ|деактив|отпис", plain)
+    action = "deactivate" if stop else "activate"
+    names = [(k, text(v.get("name")).lower().replace("ё", "е")) for k, v in bill.options.items()]
+    matches = {k for k, name in names if name and name in plain}
+    if not matches:
+        patterns = {1740: r"\b3\s*г[биг]|3\s*гига", 1249: r"перезагруз\w*\s+тариф",
+                    1244: r"мобильн\w*\s+интернет", 2027: r"доступн\w*\s+интернет",
+                    2101: r"мелоди\w*\s+вместо\s+гудка", 2102: r"гороскоп\s+дня"}
+        matches = {k for k, pattern in patterns.items() if re.search(pattern, plain)}
+    if len(matches) != 1 or re.search(r"\b(?:все|всё|любую|каждую)\b", plain):
+        return message("Уточните, какую одну услугу хотите подключить или отключить.")
+    sid = matches.pop()
+    observed = any(code(o.get("service_id")) == sid for o in records(mapping(bill.profile.get("detalization")).get("operations")))
+    offered = bill.service(sid, action, observed_charge=observed)
+    if not offered:
+        return message("Для этого номера действие с указанной услугой недоступно.")
+    description, button = offered
+    return message(description + " Изменение произойдёт только после кнопки и кода из SMS.", [button])
+
+
+def route(question):
+    """Временный словарный роутер для демо; роли 1 и 4 могут заменить его."""
+    value = question.strip().lower().replace("ё", "е")
+    # Не принимаем номер из пользовательского ввода как ключ поиска. Даже свой
+    # номер вводить не нужно: профиль определяется исключительно токеном.
+    if (re.search(r"(?<!\d)(?:\+?[78][\s().-]*)?9(?:[\s().-]*\d){9}(?!\d)", value)
+            or re.search(r"(?:чуж|друг)\w*\s+(?:абонент|номер)", value)):
+        return "number", set()
+    if re.search(r"перенос\w*\s+номер|перенест\w*\s+номер|верни\w*\s+(?:деньг|плат)|возврат|вернуть\s+(?:деньг|плат)|ошибочн\w*\s+плат", value):
+        return "handoff", set()
+    if re.search(r"(?:apn|настройк\w*|точк\w*\s+доступа|интернет).{0,55}не помог", value):
+        return "apn_failed", set()
+    if re.search(r"(?:не\s+(?:работа\w*|ловит|грузит)|пропал\w*|медленн\w*|нет\s+(?:мобильного\s+)?(?:интернет|инет|связи))", value) and re.search(r"интернет|инет|связ|мобильн|lte|трафик", value):
+        return "internet", set()
+    if re.search(r"почему.*спис|за что.*спис|куда.*(?:деньг|спис)|детализац|оспор", value):
+        return "charges", set()
+    if re.search(r"подключ|отключ|активир|деактив|перезагруз\w*\s+тариф|отпис", value):
+        return "service", set()
+    if re.search(r"(?:доступн|какие).*услуг", value):
+        return "available", set()
+    if re.search(r"(?:пополн|сколько.*(?:внести|закинуть)|погасить)", value):
+        return "topup", set()
+    fields = set()
+    if re.search(r"тариф|абонплат", value) and not re.search(r"смен|поменя", value):
+        fields.add("tariff")
+    if re.search(r"баланс|сколько.*(?:денег|на сч[её]те)", value):
+        fields.add("balance")
+    if re.search(r"когда.*спи|дата.*спи|следующ\w*\s+спис", value):
+        if "тариф" not in value:
+            fields.discard("tariff")
+        fields.add("date")
+    if re.search(r"остат|остал|сколько.*(?:гб|гиг|трафик|минут|sms|смс)|(?:пакет|гигабайт)\w*\s+исчерпан", value):
+        fields.add("packs")
+    return ("facts", fields) if fields else ("clarify", set())
+
+
+def respond(bill, intent, question, fields=(), links=None):
+    if intent == "number":
+        return message("Могу показать данные только номера, с которого вы вошли. Номер писать не нужно.")
+    if intent == "clarify":
+        return message("Что хотите проверить?", [
+            {"kind": "reply", "label": "Интернет", "text": "Не работает интернет"},
+            {"kind": "reply", "label": "Баланс", "text": "Проверить баланс"},
+            {"kind": "reply", "label": "Списания", "text": "Почему списали деньги?"}])
+    if intent == "internet":
+        return bill.internet(links)
+    if intent == "facts":
+        return bill.facts(fields)
+    if intent == "charges":
+        return bill.charges(question)
+    if intent == "service":
+        return service_request(bill, question)
+    if intent == "available":
+        return bill.available()
+    if intent == "topup":
+        reason = "unpaid" if code(bill.roaming.get("status_id")) == 3 else "debt"
+        minimum = bill.minimum(reason)
+        if minimum is None and bill.balance is not None and bill.balance >= 0 and reason == "debt":
+            return message(f"Баланс: {rub(bill.balance)}. Обязательного пополнения по долгу нет.")
+        body, buttons = bill.topup(minimum)
+        return message(body, buttons)
+    if intent == "apn_failed":
+        if bill.diagnosis() != "apn":
+            return bill.internet(links)
+        return {"type": "handoff", "intent": "internet_apn_failed", "question": question,
+                "checked": ["регион", "баланс", "пакеты", "услуги", "настройки точки доступа со слов абонента"],
+                "summary": "Ограничений в профиле не найдено, проверка APN не помогла."}
+    if intent == "handoff":
+        return {"type": "handoff", "intent": "operator_request", "question": question,
+                "checked": ["профиль абонента"], "summary": "Вопрос требует оператора; действие не выполнялось."}
+    return respond(bill, "clarify", question)

@@ -16,6 +16,7 @@ services:
     build: ./agent-example
     environment:
       STAND_URL: ${STAND_URL}
+      MOTIV_COOLDOWN_URL: ${MOTIV_COOLDOWN_URL:-}
       # Ваша модель (организаторы модель не выдают) — задаётся в .env
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}

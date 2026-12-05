@@ -14,7 +14,9 @@ import httpx
 from fastapi import FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from billing_rules import Billing, respond, route, safe_url
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
@@ -29,7 +31,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 class ChatIn(BaseModel):
     message: str
-    history: list[dict] = []
+    history: list[dict] = Field(default_factory=list)
 
 
 def sse(ev: dict) -> str:
@@ -44,23 +46,18 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
 
 
 async def handle(msg: ChatIn, token: str):
-    """Асинхронный генератор событий. Здесь будет ваш агент."""
-    yield {"type": "status", "label": "Получаю данные абонента…"}
+    intent, fields = route(msg.message)
+    if intent in {"clarify", "number"}:
+        yield respond(None, intent, msg.message)
+        return
+    yield {"type": "status", "label": "Проверяю данные биллинга…"}
     profile = await stand("GET", "/profile", token)
-    yield {"type": "status", "label": "Ищу в базе знаний…"}
-    kb = await stand("GET", "/kb/search", token, params={"q": msg.message, "limit": 1})
-    top = kb["results"][0] if kb["results"] else None
-    yield {"type": "status", "label": "Формулирую ответ…"}
-    answer = await llm([
-        {"role": "system", "content": "Ты ассистент поддержки оператора Мотив. Отвечай кратко, по-русски, "
-                                      "только по тексту статьи."},
-        {"role": "user", "content": f"Статья: {top['text'] if top else 'нет'}\n\nВопрос абонента: {msg.message}"},
-    ])
-    # ВНИМАНИЕ: модель иногда отвечает чушью (китайский текст, обрыв, зацикливание, чужие цифры…).
-    # Здесь ответ показывается как есть — проверить его и не пропустить мусор к абоненту — ваша задача.
-    yield {"type": "message", "text": (
-        f"Это пример агента. Абонент: **{profile['owner']['full_name']}**. "
-        f"Статья: «{top['title'] if top else 'не найдена'}».\n\n{answer}")}
+    billing = Billing(profile)
+    links = {"regional": "https://whitelist.motivtelecom.ru/"}
+    cooldown_url = safe_url(os.getenv("MOTIV_COOLDOWN_URL"), STAND_URL)
+    if cooldown_url:
+        links["cooldown"] = cooldown_url
+    yield respond(billing, intent, msg.message, fields, links)
 
 
 async def llm(messages: list[dict]) -> str:
@@ -87,9 +84,10 @@ async def chat(body: ChatIn, authorization: str = Header(...)):
             async for ev in handle(body, authorization):
                 yield sse(ev)
         except httpx.HTTPStatusError as e:   # ошибка стенда (ошибки модели приходят как RuntimeError из llm())
-            yield sse({"type": "error", "text": f"Стенд ответил ошибкой: {e.response.text[:200]}"})
-        except Exception as e:  # noqa: BLE001
-            yield sse({"type": "error", "text": f"Ошибка агента: {e}"})
+            err = "Сессия истекла. Войдите снова." if e.response.status_code == 401 else "Биллинг временно недоступен. Попробуйте позже."
+            yield sse({"type": "error", "text": err})
+        except (httpx.RequestError, ValueError, TypeError):
+            yield sse({"type": "error", "text": "Не удалось получить данные биллинга. Попробуйте позже."})
     return StreamingResponse(stream(), media_type="text/event-stream")
 
 
