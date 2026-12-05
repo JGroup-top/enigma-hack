@@ -2,7 +2,7 @@
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 
-from internet_explanation import explain_unpaid
+from .internet_explanation import explain_unpaid
 
 
 MINIMUM_TOPUP = Decimal("193.01")

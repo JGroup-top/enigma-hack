@@ -1,13 +1,14 @@
 import asyncio
 import json
 import os
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
 import main as agent
-from classifier import classify
+from classifier import FALLBACK, Classification, classify, normalize
 from test_billing_rules import profile
 
 
@@ -24,10 +25,10 @@ def events(response):
 
 class ChatContractTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        env = patch.dict(os.environ, {"ENGINE_URL": "", "ENGINE_CONFIDENCE_THRESHOLD": "0"})
+        env = patch.dict(os.environ, {"ENGINE_URL": "", "ENGINE_THRESHOLD": "0"})
         env.start()
         self.addCleanup(env.stop)
-        settings = patch.multiple(agent, gigachat=None, LLM_BASE_URL="", INTERNET_DEMO_MODE="")
+        settings = patch.multiple(agent, model=SimpleNamespace(configured=False), INTERNET_DEMO_MODE="")
         settings.start()
         self.addCleanup(settings.stop)
         self.client = httpx.AsyncClient(
@@ -124,7 +125,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             return await classify(text, history, threshold=threshold, username="test", password="test",
                                   transport=httpx.MockTransport(engine_request))
 
-        with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_CONFIDENCE_THRESHOLD": "0.8"}):
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_THRESHOLD": "0.8"}):
             with patch.object(agent, "classify", classifier), patch.object(
                 agent, "stand", new_callable=AsyncMock
             ) as stand:
@@ -139,7 +140,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         bill_profile = profile(gb=0, unpaid=True, balances=("120",))
         bill_profile["roaming"]["tariff"]["constructor"]["abon"] = "313"
         with patch.object(agent, "INTERNET_DEMO_MODE", ""), patch.object(
-            agent, "gigachat", object()
+            agent, "model", SimpleNamespace(configured=True)
         ), patch.object(agent, "stand", AsyncMock(return_value=bill_profile)) as stand, patch.object(
             agent, "llm", AsyncMock(return_value=MODEL_TOPUP_REPLY)
         ) as model:
@@ -172,7 +173,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         models = [AsyncMock(return_value=reply) for reply in invalid_replies] + [AsyncMock(side_effect=TimeoutError)]
         for model in models:
             with self.subTest(model=model), patch.object(agent, "INTERNET_DEMO_MODE", ""), patch.object(
-                agent, "gigachat", object()
+                agent, "model", SimpleNamespace(configured=True)
             ), patch.object(agent, "stand", AsyncMock(return_value=bill_profile)), patch.object(agent, "llm", model):
                 result = events(await self.post("Не работает интернет"))[-1]
             model.assert_awaited_once()
@@ -182,7 +183,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         for limit in ("0.50", "15000"):
             bill_profile = profile(gb=0, unpaid=True, balances=("500",))
             bill_profile["payment_limit"]["left_rub"] = limit
-            with self.subTest(limit=limit), patch.object(agent, "gigachat", object()), patch.object(
+            with self.subTest(limit=limit), patch.object(agent, "model", SimpleNamespace(configured=True)), patch.object(
                 agent, "stand", AsyncMock(return_value=bill_profile)
             ), patch.object(agent, "llm", new_callable=AsyncMock) as model:
                 result = events(await self.post("Не работает интернет"))[-1]
@@ -192,7 +193,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_cooldown_diagnosis_does_not_call_explanation_model(self):
         bill_profile = profile(ids=(2207,), gb=0, unpaid=True)
         with patch.object(agent, "INTERNET_DEMO_MODE", ""), patch.object(
-            agent, "gigachat", object()
+            agent, "model", SimpleNamespace(configured=True)
         ), patch.object(agent, "stand", AsyncMock(return_value=bill_profile)), patch.object(
             agent, "llm", new_callable=AsyncMock
         ) as model:
@@ -201,8 +202,72 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("период охлаждения", result["text"])
         self.assertNotIn("topup", {button["kind"] for button in result["buttons"]})
 
+    async def test_uncertain_internet_can_use_model_then_run_billing(self):
+        question = "Со вчерашнего вечера вообще ничего не грузит"
+
+        async def low_confidence_prediction(text, history, *, threshold):
+            return normalize({"intentId": 1, "decision": "self", "confidence": 32}, threshold)
+
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_THRESHOLD": "0.6"}), patch.object(
+            agent, "model", SimpleNamespace(configured=True)
+        ), patch.object(
+            agent, "classify", low_confidence_prediction
+        ), patch.object(
+            agent, "llm", AsyncMock(side_effect=["internet", MODEL_TOPUP_REPLY])
+        ) as model, patch.object(
+            agent, "stand", AsyncMock(return_value=profile(gb=0, unpaid=True, balances=("307",)))
+        ) as stand:
+            result = events(await self.post(question))[-1]
+        self.assertEqual(model.await_count, 2)
+        route_prompt, reply_prompt = [call.args[0] for call in model.await_args_list]
+        self.assertEqual(route_prompt[-1], {"role": "user", "content": question})
+        self.assertNotIn(question, json.dumps(reply_prompt, ensure_ascii=False))
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+        self.assertEqual(result["buttons"][0]["amount"], 193.01)
+
+    async def test_balance_runs_model_only_when_dot_is_uncertain(self):
+        for prediction, expected_calls in [
+            (Classification(15, "self", 0.95), 0),
+            (Classification(15, "clarify", 0.4), 1),
+        ]:
+            with self.subTest(prediction=prediction), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+                agent, "model", SimpleNamespace(configured=True)
+            ), patch.object(
+                agent, "classify", AsyncMock(return_value=prediction)
+            ), patch.object(
+                agent, "llm", AsyncMock(return_value="balance")
+            ) as model, patch.object(
+                agent, "stand", AsyncMock(return_value=profile(balances=("120",)))
+            ) as stand:
+                result = events(await self.post("Проверь баланс"))[-1]
+            self.assertEqual(model.await_count, expected_calls)
+            stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+            self.assertEqual(result["rows"], [{"label": "Баланс", "value": "120,00 ₽"}])
+
+    async def test_uncertain_routing_clarifies_without_billing(self):
+        ambiguous = Classification(0, "clarify", 0.4)
+        cases = [
+            ("Привет", ambiguous, "balance", 0),
+            ("Помогите", ambiguous, "internet", 0),
+            ("Баланс счёта 12345678", ambiguous, "balance", 0),
+            ("Проверь баланс", FALLBACK, "balance", 0),
+            ("Проверь баланс", ambiguous, "clarify", 1),
+            ("Проверь баланс", ambiguous, "balance and topup", 1),
+            ("Проверь баланс", ambiguous, TimeoutError(), 1),
+        ]
+        for question, prediction, answer, expected_calls in cases:
+            model = AsyncMock(side_effect=[answer])
+            with self.subTest(question=question, answer=answer), patch.dict(
+                os.environ, {"ENGINE_URL": "http://engine"}
+            ), patch.object(agent, "model", SimpleNamespace(configured=True)), patch.object(
+                agent, "classify", AsyncMock(return_value=prediction)
+            ), patch.object(agent, "llm", model), patch.object(agent, "stand", new_callable=AsyncMock) as stand:
+                result = events(await self.post(question))[-1]
+            self.assertEqual(model.await_count, expected_calls)
+            stand.assert_not_awaited()
+            self.assertEqual(result["text"], "Что хотите проверить?")
+
     async def test_classification_paths_do_not_read_unneeded_profile(self):
-        from classifier import Classification
         cases = [
             (Classification(0, "clarify", 0.0), "Что хотите проверить?"),
             (Classification(10, "self", 0.9), "Этот вопрос пока не могу обработать."),

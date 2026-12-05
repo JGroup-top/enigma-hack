@@ -35,10 +35,19 @@ PLACEHOLDER = re.compile(r"\{(BALANCE|FEE|TOPUP)\}", re.IGNORECASE)
 FACTS = "Факты: «Пакет интернета исчерпан. Абонентская плата не списалась». "
 
 
+def validate_wording(answer: object, pattern: re.Pattern[str]) -> str | None:
+    if not isinstance(answer, str):
+        return None
+    text = answer.strip()
+    if pattern.fullmatch(text):
+        return text.removesuffix(".") + "."
+    return None
+
+
 async def verified_text(
     call_model: Callable[[list[dict]], Awaitable[str]],
     instructions: str,
-    pattern: re.Pattern,
+    pattern: re.Pattern[str],
 ) -> str | None:
     prompt = [
         {"role": "system", "content": "Ты редактор коротких сообщений. Перефразируй факты без выводов и пояснений."},
@@ -49,11 +58,12 @@ async def verified_text(
     except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError, ImportError) as error:
         logger.info("Internet explanation: fallback after model error (%s)", type(error).__name__)
         return None
-    if isinstance(answer, str) and pattern.fullmatch(answer.strip()):
+    wording = validate_wording(answer, pattern)
+    if wording is not None:
         logger.info("Internet explanation: verified model explanation")
-        return answer.strip().removesuffix(".") + "."
-    logger.info("Internet explanation: fallback after response validation")
-    return None
+    else:
+        logger.info("Internet explanation: fallback after response validation")
+    return wording
 
 
 async def explain_unpaid(call_model: Callable[[list[dict]], Awaitable[str]]) -> str | None:

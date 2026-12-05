@@ -9,22 +9,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_reply
+from ai_support.intent_fallback import resolve_uncertain_intent
+from ai_support.internet_demo import internet_demo_events
+from ai_support.model import LanguageModel
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
-from gigachat_client import GigaChatClient
-from internet_demo import internet_demo_events
-from internet_explanation import explain_unpaid_topup
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
 # Меняется тремя переменными в .env: адрес API (…/v1), ключ и имя модели.
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "")
 INTERNET_DEMO_MODE = os.getenv("INTERNET_DEMO_MODE", "")
-GIGACHAT_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS", "")
-gigachat = (GigaChatClient(GIGACHAT_CREDENTIALS, os.getenv("GIGACHAT_SCOPE") or "GIGACHAT_API_PERS",
-                           os.getenv("GIGACHAT_CA_PEM", "")) if GIGACHAT_CREDENTIALS else None)
+model = LanguageModel.from_environment()
 
 app = FastAPI(title="Агент МОТИВ")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -52,6 +48,7 @@ BILLING_ROUTES = {
     7: ("internet", ()), 9: ("service", ()), 12: ("facts", ("date",)),
     13: ("facts", ("packs",)), 14: ("service", ()), 15: ("facts", ("balance",)),
 }
+FALLBACK_INTENTS = {"internet": 1, "balance": 15}
 
 
 async def select_route(msg: ChatIn, local_route):
@@ -68,6 +65,11 @@ async def select_route(msg: ChatIn, local_route):
     if prediction.decision == "handoff":
         return "handoff", (prediction.intent_id,)
     if prediction.decision != "self" or prediction.intent_id == 0:
+        intent = await resolve_uncertain_intent(
+            prediction, local_route[0], msg.message, llm if model.configured else None,
+        )
+        if intent in FALLBACK_INTENTS:
+            return BILLING_ROUTES[FALLBACK_INTENTS[intent]]
         return "clarify", ()
     return BILLING_ROUTES.get(prediction.intent_id, ("unsupported", ()))
 
@@ -102,41 +104,16 @@ async def handle(msg: ChatIn, token: str):
     if cooldown_url:
         links["cooldown"] = cooldown_url
     result = respond(billing, intent, msg.message, fields, links)
-    if (intent == "internet" and (gigachat is not None or (LLM_BASE_URL and LLM_MODEL))
-            and billing.diagnosis() == "unpaid"):
-        minimum = billing.minimum("unpaid")
-        # If billing raised the payment to its floor or suppressed the action,
-        # present the original explanation of the payment limit or floor.
-        if minimum is not None and any(
-            button["kind"] == "topup" and button["amount"] == float(minimum)
-            for button in result.get("buttons", ())
-        ):
-            yield {"type": "status", "label": "Формулирую ответ…"}
-            wording = await explain_unpaid_topup(
-                llm, balance=billing.balance, fee=billing.abon, minimum=minimum,
-            )
-            if wording is not None:
-                result = {**result, "text": wording}
+    topup = unpaid_topup_for_reply(intent, billing, result) if model.configured else None
+    if topup is not None:
+        yield {"type": "status", "label": "Формулирую ответ…"}
+        result = await explain_billing_reply(result, topup, llm)
     yield result
 
 
 async def llm(messages: list[dict]) -> str:
-    """Вызов вашей модели (OpenAI-совместимый /chat/completions). Замените, если у модели другой API."""
-    if gigachat is not None:
-        return await gigachat.complete(LLM_MODEL or "GigaChat-2", messages)
-    if not LLM_BASE_URL or not LLM_MODEL:
-        raise RuntimeError("Модель не настроена: задайте LLM_BASE_URL, LLM_API_KEY и LLM_MODEL в .env")
-    headers = {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
-    try:
-        async with httpx.AsyncClient(base_url=LLM_BASE_URL, timeout=120) as c:
-            r = await c.post("/chat/completions", headers=headers,
-                             json={"model": LLM_MODEL, "messages": messages, "temperature": 0.2})
-            r.raise_for_status()
-            return r.json()["choices"][0]["message"]["content"] or ""
-    except httpx.HTTPStatusError as e:
-        raise RuntimeError(f"Модель ответила ошибкой {e.response.status_code}: {e.response.text[:200]}") from e
-    except httpx.HTTPError as e:
-        raise RuntimeError(f"Не удалось обратиться к модели ({LLM_BASE_URL}): {e}") from e
+    """Run a completion through the configured provider."""
+    return await model.complete(messages)
 
 
 @app.post("/chat")

@@ -1,4 +1,4 @@
-"""OAuth-backed GigaChat completion client."""
+"""GigaChat transport and OAuth token lifecycle."""
 import asyncio
 import ssl
 import time
@@ -21,25 +21,30 @@ class GigaChatClient:
 
     async def _access_token(self, client: httpx.AsyncClient, rejected: str = "") -> str:
         async with self._lock:
-            if self._token and self._token != rejected and time.monotonic() < self._refresh_at:
-                return self._token
-            response = await client.post(
-                OAUTH_URL,
-                headers={"Authorization": f"Basic {self._credentials}", "RqUID": str(uuid.uuid4()), "Accept": "application/json"},
-                data={"scope": self._scope}, timeout=15,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            token = payload["access_token"]
-            expires_at = float(payload["expires_at"])
-            if expires_at >= 10_000_000_000:
-                expires_at /= 1000
-            remaining = expires_at - time.time()
-            if not isinstance(token, str) or not token or remaining <= 0:
-                raise ValueError("Invalid GigaChat access token")
-            self._token = token
-            self._refresh_at = time.monotonic() + max(0, remaining - 60)
-            return token
+            if not self._token or self._token == rejected or time.monotonic() >= self._refresh_at:
+                self._token, self._refresh_at = await self._fetch_token(client)
+            return self._token
+
+    async def _fetch_token(self, client: httpx.AsyncClient) -> tuple[str, float]:
+        response = await client.post(
+            OAUTH_URL,
+            headers={
+                "Authorization": f"Basic {self._credentials}",
+                "RqUID": str(uuid.uuid4()),
+                "Accept": "application/json",
+            },
+            data={"scope": self._scope}, timeout=15,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        token = payload["access_token"]
+        expires_at = float(payload["expires_at"])
+        if expires_at >= 10_000_000_000:
+            expires_at /= 1000
+        remaining = expires_at - time.time()
+        if not isinstance(token, str) or not token or remaining <= 0:
+            raise ValueError("Invalid GigaChat access token")
+        return token, time.monotonic() + max(0, remaining - 60)
 
     async def complete(self, model: str, messages: list[dict]) -> str:
         verify = True
