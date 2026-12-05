@@ -61,6 +61,20 @@ class BillingRulesTests(unittest.TestCase):
         p['billing']['balance'][0]['sum'] = '600'
         self.assertNotIn('topup', [x['kind'] for x in Billing(p).internet()['buttons']])
 
+    def test_card_returns_only_requested_profile_fields(self):
+        bill = Billing(profile(gb="2.50", balances=("300.19", "-0.10")))
+        cases = {
+            "balance": [("Баланс", "300,09 ₽")],
+            "tariff": [("Тариф", "Тест"), ("Абонплата", "500,00 ₽")],
+            "date": [("Следующее списание", "20.12.2026")],
+            "packs": [("Гб", "2,5 из 20")],
+        }
+        for field, expected in cases.items():
+            with self.subTest(field=field):
+                event = bill.facts({field})
+                self.assertEqual(event["type"], "card")
+                self.assertEqual([(r["label"], r["value"]) for r in event["rows"]], expected)
+
     def test_cards_charge_and_missing(self):
         p = profile()
         b = Billing(p)
