@@ -13,6 +13,7 @@ from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
 from internet_demo import internet_demo_events
+from internet_explanation import explain_unpaid_topup
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
@@ -100,7 +101,23 @@ async def handle(msg: ChatIn, token: str):
     cooldown_url = safe_url(os.getenv("MOTIV_COOLDOWN_URL"), STAND_URL)
     if cooldown_url:
         links["cooldown"] = cooldown_url
-    yield respond(billing, intent, msg.message, fields, links)
+    result = respond(billing, intent, msg.message, fields, links)
+    if (intent == "internet" and (gigachat is not None or (LLM_BASE_URL and LLM_MODEL))
+            and billing.diagnosis() == "unpaid"):
+        minimum = billing.minimum("unpaid")
+        # If billing raised the payment to its floor or suppressed the action,
+        # present the original explanation of the payment limit or floor.
+        if minimum is not None and any(
+            button["kind"] == "topup" and button["amount"] == float(minimum)
+            for button in result.get("buttons", ())
+        ):
+            yield {"type": "status", "label": "Формулирую ответ…"}
+            wording = await explain_unpaid_topup(
+                llm, balance=billing.balance, fee=billing.abon, minimum=minimum,
+            )
+            if wording is not None:
+                result = {**result, "text": wording}
+    yield result
 
 
 async def llm(messages: list[dict]) -> str:
