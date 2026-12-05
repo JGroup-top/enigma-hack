@@ -47,7 +47,7 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
 async def handle(msg: ChatIn, token: str):
     """Асинхронный генератор событий. Здесь будет ваш агент."""
     yield {"type": "status", "label": "Определяю тему обращения…"}
-    result = await classify(msg.message, msg.history, threshold=float(os.getenv("ENGINE_THRESHOLD", "0.18")))
+    result = await classify(msg.message, msg.history, threshold=float(os.getenv("ENGINE_THRESHOLD", "0")))
     if result.decision == "clarify":
         yield {"type": "message", "text": "Уточните, пожалуйста, что именно произошло и какой результат вы хотите получить?"}
         return
