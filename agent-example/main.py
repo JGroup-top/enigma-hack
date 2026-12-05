@@ -1,42 +1,37 @@
-"""Пример бэкенда агента: показывает протокол «приложение ↔ агент ↔ стенд». Кейс НЕ решает.
-
-    POST /chat  {message, history}  Authorization: Bearer <токен абонента>  →  SSE-поток событий
-    POST /chat/proactive            (необязательно) подсказка на главном экране
-
-Замените handle() своей логикой: классификатор намерений, правила диагностики, LLM и т. д.
-Токен абонента пробрасывается на стенд как есть — агент видит только этого абонента.
-Модель — ваша: любая с OpenAI-совместимым интерфейсом (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL в .env).
-"""
+"""MOTIV chat entry point: SSE routing and read-only billing."""
 import json
 import os
+import re
 
 import httpx
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
 from internet_demo import internet_demo_events
-from fastapi import FastAPI, Header
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
-INTERNET_DEMO_MODE = os.getenv("INTERNET_DEMO_MODE", "")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
 # Меняется тремя переменными в .env: адрес API (…/v1), ключ и имя модели.
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
+INTERNET_DEMO_MODE = os.getenv("INTERNET_DEMO_MODE", "")
 GIGACHAT_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS", "")
 gigachat = (GigaChatClient(GIGACHAT_CREDENTIALS, os.getenv("GIGACHAT_SCOPE") or "GIGACHAT_API_PERS",
                            os.getenv("GIGACHAT_CA_PEM", "")) if GIGACHAT_CREDENTIALS else None)
 
-app = FastAPI(title="Пример агента")
+app = FastAPI(title="Агент МОТИВ")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 class ChatIn(BaseModel):
     message: str
-    history: list[dict] = []
+    history: list[dict] = Field(default_factory=list)
 
 
 def sse(ev: dict) -> str:
@@ -50,36 +45,62 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
         return r.json()
 
 
+# Классы из files/intents.md. Остальные намерения пока не подключены.
+BILLING_ROUTES = {
+    1: ("internet", ()), 2: ("facts", ("tariff",)), 4: ("charges", ()),
+    7: ("internet", ()), 9: ("service", ()), 12: ("facts", ("date",)),
+    13: ("facts", ("packs",)), 14: ("service", ()), 15: ("facts", ("balance",)),
+}
+
+
+async def select_route(msg: ChatIn, local_route):
+    # Явные сценарии биллинга, для которых у модели нет отдельной метки.
+    if local_route[0] in {"topup", "available", "apn_failed"}:
+        return local_route
+    if not os.getenv("ENGINE_URL", "").strip():
+        return local_route
+    try:
+        threshold = float(os.getenv("ENGINE_THRESHOLD", "0"))
+    except ValueError:
+        return "clarify", ()
+    prediction = await classify(msg.message, msg.history, threshold=threshold)
+    if prediction.decision == "handoff":
+        return "handoff", (prediction.intent_id,)
+    if prediction.decision != "self" or prediction.intent_id == 0:
+        return "clarify", ()
+    return BILLING_ROUTES.get(prediction.intent_id, ("unsupported", ()))
+
+
 async def handle(msg: ChatIn, token: str):
-    """Асинхронный генератор событий. Здесь будет ваш агент."""
-    yield {"type": "status", "label": "Определяю тему обращения…"}
-    result = await classify(msg.message, msg.history, threshold=float(os.getenv("ENGINE_THRESHOLD", "0")))
-    if result.decision == "clarify":
-        yield {"type": "message", "text": "Уточните, пожалуйста, что именно произошло и какой результат вы хотите получить?"}
+    local_route = route(msg.message)
+    if local_route[0] == "number":
+        yield respond(None, "number", msg.message)
         return
-    if result.decision == "handoff":
-        yield {"type": "message", "text": "Для решения этого вопроса обратитесь к специалисту поддержки оператора."}
+    yield {"type": "status", "label": "Проверяю запрос…"}
+    intent, fields = await select_route(msg, local_route)
+    if intent == "clarify":
+        yield respond(None, intent, msg.message)
         return
-    if result.intent_id == 1 and INTERNET_DEMO_MODE in {"fixture", "model"}:
+    if intent == "handoff":
+        yield {"type": "handoff", "intent": str(fields[0]) if fields else "operator_request",
+               "question": msg.message, "checked": [],
+               "summary": "Вопрос требует оператора; действие не выполнялось."}
+        return
+    if intent == "unsupported":
+        yield {"type": "message", "text": "Этот вопрос пока не могу обработать. Уточните, что нужно проверить по тарифу, балансу или интернету."}
+        return
+    if intent == "internet" and INTERNET_DEMO_MODE in {"fixture", "model"} and msg.message.strip().casefold().rstrip(".!?") == "не работает интернет":
         async for event in internet_demo_events(llm if INTERNET_DEMO_MODE == "model" else None):
             yield event
         return
-    yield {"type": "status", "label": "Получаю данные абонента…"}
+    yield {"type": "status", "label": "Проверяю данные биллинга…"}
     profile = await stand("GET", "/profile", token)
-    yield {"type": "status", "label": "Ищу в базе знаний…"}
-    kb = await stand("GET", "/kb/search", token, params={"q": msg.message, "limit": 1})
-    top = kb["results"][0] if kb["results"] else None
-    yield {"type": "status", "label": "Формулирую ответ…"}
-    answer = await llm([
-        {"role": "system", "content": "Ты ассистент поддержки оператора Мотив. Отвечай кратко, по-русски, "
-                                      "только по тексту статьи."},
-        {"role": "user", "content": f"Статья: {top['text'] if top else 'нет'}\n\nВопрос абонента: {msg.message}"},
-    ])
-    # ВНИМАНИЕ: модель иногда отвечает чушью (китайский текст, обрыв, зацикливание, чужие цифры…).
-    # Здесь ответ показывается как есть — проверить его и не пропустить мусор к абоненту — ваша задача.
-    yield {"type": "message", "text": (
-        f"Это пример агента. Абонент: **{profile['owner']['full_name']}**. "
-        f"Статья: «{top['title'] if top else 'не найдена'}».\n\n{answer}")}
+    billing = Billing(profile)
+    links = {"regional": "https://whitelist.motivtelecom.ru/"}
+    cooldown_url = safe_url(os.getenv("MOTIV_COOLDOWN_URL"), STAND_URL)
+    if cooldown_url:
+        links["cooldown"] = cooldown_url
+    yield respond(billing, intent, msg.message, fields, links)
 
 
 async def llm(messages: list[dict]) -> str:
@@ -103,15 +124,20 @@ async def llm(messages: list[dict]) -> str:
 
 @app.post("/chat")
 async def chat(body: ChatIn, authorization: str = Header(...)):
+    if not re.fullmatch(r"Bearer [^\s]+", authorization, re.IGNORECASE):
+        raise HTTPException(status_code=401, detail="Требуется Bearer-токен.")
+
     async def stream():
         try:
             async for ev in handle(body, authorization):
                 yield sse(ev)
-        except httpx.HTTPStatusError as e:   # ошибка стенда (ошибки модели приходят как RuntimeError из llm())
-            yield sse({"type": "error", "text": f"Стенд ответил ошибкой: {e.response.text[:200]}"})
-        except Exception as e:  # noqa: BLE001
-            yield sse({"type": "error", "text": f"Ошибка агента: {e}"})
-    return StreamingResponse(stream(), media_type="text/event-stream")
+        except httpx.HTTPStatusError as e:
+            err = "Сессия истекла. Войдите снова." if e.response.status_code == 401 else "Биллинг временно недоступен. Попробуйте позже."
+            yield sse({"type": "error", "text": err})
+        except (httpx.RequestError, ValueError, TypeError):
+            yield sse({"type": "error", "text": "Не удалось получить данные биллинга. Попробуйте позже."})
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/chat/proactive")
