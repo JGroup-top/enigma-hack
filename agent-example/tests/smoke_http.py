@@ -14,6 +14,8 @@ import uvicorn
 
 from test_billing_rules import profile
 
+from billing_rules import route
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -61,9 +63,17 @@ def main():
                       ENGINE_CONFIDENCE_THRESHOLD="0")
     engine.MODEL = engine.Classifier(engine.SEEDS)
     phrase = next(x["text"] for x in engine.SEEDS
-                  if x["intent_id"] == 1 and engine.MODEL.predict([x["text"]])[0]["decision"] == "self"
+                  if x["intent_id"] == 1 and route(x["text"])[0] == "clarify" and engine.MODEL.predict([x["text"]])[0]["decision"] == "self"
                   and engine.MODEL.predict([x["text"]])[0]["intentId"] == 1)
-    with serve(ThreadingHTTPServer(("127.0.0.1", 0), engine.Handler)) as engine_url, \
+    classified = []
+
+    class EngineHandler(engine.Handler):
+        def do_POST(self):
+            if self.path == "/api/classify":
+                classified.append(self.path)
+            return super().do_POST()
+
+    with serve(ThreadingHTTPServer(("127.0.0.1", 0), EngineHandler)) as engine_url, \
          serve(ThreadingHTTPServer(("127.0.0.1", 0), Stand)) as stand_url:
         os.environ.update(ENGINE_URL=engine_url, STAND_URL=stand_url)
         import main as agent
@@ -101,6 +111,7 @@ assert.match(regional.text, /белые списки/);
                     env={**os.environ, "REACT_APP_AGENT_URL": f"http://127.0.0.1:{port}/chat"},
                     timeout=20, check=True,
                 )
+                assert len(classified) == 2, classified
                 assert sorted(Stand.journal) == [
                     ("GET", "/profile", "Bearer test-regional"),
                     ("GET", "/profile", "Bearer test-unpaid"),

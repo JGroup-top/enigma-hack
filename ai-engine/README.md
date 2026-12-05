@@ -2,7 +2,7 @@
 
 ## Запуск в общем Docker Compose без SQLite
 
-`team-kit/docker-compose.yml` использует `ENGINE_MODE=corpus`: движок читает
+Профиль `classifier` в корневом `docker-compose.yml` использует `ENGINE_MODE=corpus`: движок читает
 `ai-engine/corpus.jsonl`, обучает Dot v8 только на строках `train` и сохраняет
 модель в Docker volume `engine-model`. Строки `holdout` используются только
 для оценки. При следующем запуске модель восстанавливается из volume, если
@@ -14,7 +14,8 @@
 ```sh
 python3 ai-engine/build_corpus.py --messages /path/to/EnigmaHack/files/messages.csv \
   --labels files/submission.csv --output ai-engine/corpus.jsonl
-docker compose up --build
+# В .env: ENGINE_URL=http://engine:8081 и ENGINE_ADMIN_PASSWORD
+docker compose --profile classifier up --build
 ```
 
 Если входные CSV находятся на другом компьютере, перенесите готовый

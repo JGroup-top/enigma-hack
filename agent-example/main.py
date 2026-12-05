@@ -54,8 +54,9 @@ BILLING_ROUTES = {
 
 
 async def select_route(msg: ChatIn, local_route):
-    # Явные сценарии биллинга, для которых у модели нет отдельной метки.
-    if local_route[0] in {"topup", "available", "apn_failed"}:
+    # Явное правило важнее вероятностной метки: один класс модели, например,
+    # не может представить запрос сразу баланса, тарифа и остатков.
+    if local_route[0] != "clarify":
         return local_route
     if not os.getenv("ENGINE_URL", "").strip():
         return local_route
@@ -73,28 +74,30 @@ async def select_route(msg: ChatIn, local_route):
 
 async def handle(msg: ChatIn, token: str):
     local_route = route(msg.message)
+    yield {"type": "status", "label": "Проверяю запрос…"}
     if local_route[0] == "number":
         yield respond(None, "number", msg.message)
         return
-    yield {"type": "status", "label": "Проверяю запрос…"}
+    if msg.message.strip().casefold() == "/demo-internet" and INTERNET_DEMO_MODE in {"fixture", "model"}:
+        async for event in internet_demo_events(llm if INTERNET_DEMO_MODE == "model" else None):
+            yield event
+        return
     intent, fields = await select_route(msg, local_route)
     if intent == "clarify":
         yield respond(None, intent, msg.message)
         return
     if intent == "handoff":
-        yield {"type": "handoff", "intent": str(fields[0]) if fields else "operator_request",
+        yield {"type": "handoff", "intent": str(next(iter(fields))) if fields else "operator_request",
                "question": msg.message, "checked": [],
                "summary": "Вопрос требует оператора; действие не выполнялось."}
         return
     if intent == "unsupported":
         yield {"type": "message", "text": "Этот вопрос пока не могу обработать. Уточните, что нужно проверить по тарифу, балансу или интернету."}
         return
-    if intent == "internet" and INTERNET_DEMO_MODE in {"fixture", "model"} and msg.message.strip().casefold().rstrip(".!?") == "не работает интернет":
-        async for event in internet_demo_events(llm if INTERNET_DEMO_MODE == "model" else None):
-            yield event
-        return
     yield {"type": "status", "label": "Проверяю данные биллинга…"}
     profile = await stand("GET", "/profile", token)
+    if not isinstance(profile, dict) or not isinstance(profile.get("billing"), dict):
+        raise ValueError("Invalid billing profile")
     billing = Billing(profile)
     links = {"regional": "https://whitelist.motivtelecom.ru/"}
     cooldown_url = safe_url(os.getenv("MOTIV_COOLDOWN_URL"), STAND_URL)
@@ -122,14 +125,20 @@ async def llm(messages: list[dict]) -> str:
         raise RuntimeError(f"Не удалось обратиться к модели ({LLM_BASE_URL}): {e}") from e
 
 
+def require_bearer(authorization: str | None) -> str:
+    if not authorization or not re.fullmatch(r"Bearer [^\s]+", authorization, re.IGNORECASE):
+        raise HTTPException(status_code=401, detail="Требуется Bearer-токен.",
+                            headers={"WWW-Authenticate": "Bearer"})
+    return authorization
+
+
 @app.post("/chat")
-async def chat(body: ChatIn, authorization: str = Header(...)):
-    if not re.fullmatch(r"Bearer [^\s]+", authorization, re.IGNORECASE):
-        raise HTTPException(status_code=401, detail="Требуется Bearer-токен.")
+async def chat(body: ChatIn, authorization: str | None = Header(default=None)):
+    token = require_bearer(authorization)
 
     async def stream():
         try:
-            async for ev in handle(body, authorization):
+            async for ev in handle(body, token):
                 yield sse(ev)
         except httpx.HTTPStatusError as e:
             err = "Сессия истекла. Войдите снова." if e.response.status_code == 401 else "Биллинг временно недоступен. Попробуйте позже."
@@ -141,7 +150,8 @@ async def chat(body: ChatIn, authorization: str = Header(...)):
 
 
 @app.post("/chat/proactive")
-async def proactive(authorization: str = Header(...)):
+async def proactive(authorization: str | None = Header(default=None)):
+    require_bearer(authorization)
     return None   # верните {"title", "text", "message", "button"}, чтобы показать плашку на главной
 
 

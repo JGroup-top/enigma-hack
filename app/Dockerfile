@@ -5,7 +5,6 @@ COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY public ./public
 COPY src ./src
-RUN find ./src -type f -name '*.j_' -exec sh -c 'for file do mv "$file" "${file%.j_}.js"; done' sh {} +
 ARG REACT_APP_STAND_URL
 ARG REACT_APP_CLIENT_ID
 ARG REACT_APP_CLIENT_SECRET

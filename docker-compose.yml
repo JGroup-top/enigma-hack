@@ -1,6 +1,4 @@
-# cp .env.example .env; укажите доступы стенда и ENGINE_ADMIN_PASSWORD.
-# Корпус: ai-engine/corpus.jsonl, собранный из CSV через build_corpus.py.
-# docker compose up --build
+# Базовый запуск не требует корпуса. Для Dot: см. README и профиль classifier.
 services:
   app:
     build:
@@ -30,16 +28,18 @@ services:
       GIGACHAT_SCOPE: ${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}
       GIGACHAT_CA_PEM: ${GIGACHAT_CA_PEM:-}
       INTERNET_DEMO_MODE: ${INTERNET_DEMO_MODE:-}
-      ENGINE_URL: http://engine:8081
+      ENGINE_URL: ${ENGINE_URL:-}
       ENGINE_ADMIN_USER: ${ENGINE_ADMIN_USER:-admin}
-      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:?Set ENGINE_ADMIN_PASSWORD in .env}
+      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:-}
       ENGINE_THRESHOLD: ${ENGINE_THRESHOLD:-0}
     ports: ["8000:8000"]
     depends_on:
       engine:
         condition: service_healthy
+        required: false
 
   engine:
+    profiles: ["classifier"]
     build:
       context: ./ai-engine
     environment:
@@ -47,9 +47,14 @@ services:
       CORPUS_PATH: /corpus/corpus.jsonl
       MODEL_PATH: /data/enigma-model.joblib
       ENGINE_ADMIN_USER: ${ENGINE_ADMIN_USER:-admin}
-      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:?Set ENGINE_ADMIN_PASSWORD in .env}
+      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:-}
     volumes:
-      - ./ai-engine/corpus.jsonl:/corpus/corpus.jsonl:ro
+      - type: bind
+        source: ./ai-engine/corpus.jsonl
+        target: /corpus/corpus.jsonl
+        read_only: true
+        bind:
+          create_host_path: false
       - engine-model:/data
     ports:
       - "127.0.0.1:8081:8081"

@@ -52,9 +52,10 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
   const patch = (id, fn) => setMessages((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
 
   const doHandoff = async (ev) => {
-    const question = ev.question || messagesRef.current.find((m) => m.role === 'user')?.text || '';
+    const question = ev.question || [...messagesRef.current].reverse().find((m) => m.role === 'user')?.text || '';
     try {
       const r = await handoff({ summary: ev.summary || '', question, checked: ev.checked || null, intent: ev.intent || null });
+      if (!r?.ticket_id) throw new Error('Стенд не вернул номер обращения.');
       setPersona('operator');
       push({ role: 'assistant', system: true, text: `${r.message} Номер обращения: **${r.ticket_id}**.` });
     } catch (e) {
