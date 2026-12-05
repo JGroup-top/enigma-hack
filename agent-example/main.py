@@ -13,6 +13,7 @@ from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_rep
 from ai_support.intent_fallback import resolve_uncertain_intent
 from ai_support.internet_demo import internet_demo_events
 from ai_support.model import LanguageModel
+from ai_support.support_scope import detect_support_scope, off_topic_reply
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 
@@ -80,7 +81,11 @@ async def handle(msg: ChatIn, token: str):
         yield respond(None, "number", msg.message)
         return
     yield {"type": "status", "label": "Проверяю запрос…"}
-    intent, fields = await select_route(msg, local_route)
+    scope = detect_support_scope(msg.message, local_route[0])
+    if scope == "off_topic":
+        yield {"type": "message", "text": await off_topic_reply(llm if model.configured else None)}
+        return
+    intent, fields = local_route if scope == "mixed" else await select_route(msg, local_route)
     if intent == "clarify":
         yield respond(None, intent, msg.message)
         return

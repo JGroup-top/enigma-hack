@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 import main as agent
+from ai_support.support_scope import DEFAULT_REPLY
 from classifier import FALLBACK, Classification, classify, normalize
 from test_billing_rules import profile
 
@@ -266,6 +267,54 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(model.await_count, expected_calls)
             stand.assert_not_awaited()
             self.assertEqual(result["text"], "Что хотите проверить?")
+
+    async def test_off_topic_stays_in_chat_with_verified_model_reply(self):
+        question = "Посоветуй фильм"
+        wording = "Я помогаю с услугами Мотива. Задайте вопрос по тарифам, связи или списаниям."
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "model", SimpleNamespace(configured=True)
+        ), patch.object(
+            agent, "classify", AsyncMock(return_value=Classification(0, "handoff", 0.8))
+        ) as dot, patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(
+            agent, "llm", AsyncMock(return_value=wording)
+        ) as llm:
+            stream = events(await self.post(question))
+        dot.assert_not_awaited()
+        stand.assert_not_awaited()
+        llm.assert_awaited_once()
+        self.assertNotIn(question, json.dumps(llm.await_args.args[0], ensure_ascii=False))
+        self.assertEqual([event["type"] for event in stream], ["status", "message"])
+        self.assertEqual(stream[-1], {"type": "message", "text": wording})
+
+    async def test_off_topic_keeps_safe_reply_without_valid_model_output(self):
+        for configured, mock in [
+            (False, AsyncMock()),
+            (True, AsyncMock(return_value="Вот фильм. [Ссылка](https://example.test/)")),
+            (True, AsyncMock(side_effect=TimeoutError)),
+        ]:
+            with self.subTest(configured=configured, model=mock), patch.object(
+                agent, "model", SimpleNamespace(configured=configured)
+            ), patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(agent, "llm", mock):
+                result = events(await self.post("Какая завтра погода?"))[-1]
+            stand.assert_not_awaited()
+            self.assertEqual(mock.await_count, int(configured))
+            self.assertEqual(result, {"type": "message", "text": DEFAULT_REPLY})
+
+    async def test_mixed_weather_and_charges_uses_billing_route(self):
+        bill_profile = profile()
+        bill_profile["detalization"] = {"operations": [{"name": "Абонплата", "price": "313"}]}
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "model", SimpleNamespace(configured=True)
+        ), patch.object(
+            agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.66))
+        ), patch.object(agent, "stand", AsyncMock(return_value=bill_profile)) as stand, patch.object(
+            agent, "llm", new_callable=AsyncMock
+        ) as llm:
+            result = events(await self.post("Какая погода и почему у меня списали деньги?"))[-1]
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+        llm.assert_not_awaited()
+        self.assertEqual(result["type"], "card")
+        self.assertIn("313,00 ₽", json.dumps(result, ensure_ascii=False))
 
     async def test_classification_paths_do_not_read_unneeded_profile(self):
         cases = [
