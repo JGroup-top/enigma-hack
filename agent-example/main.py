@@ -48,6 +48,9 @@ BILLING_ROUTES = {
 
 
 async def select_route(msg: ChatIn, local_route):
+    # Явные сценарии биллинга, для которых у модели нет отдельной метки.
+    if local_route[0] in {"topup", "available", "apn_failed"}:
+        return local_route
     if not os.getenv("ENGINE_URL", "").strip():
         return local_route
     try:
@@ -59,8 +62,6 @@ async def select_route(msg: ChatIn, local_route):
         return "handoff", (prediction.intent_id,)
     if prediction.decision != "self" or prediction.intent_id == 0:
         return "clarify", ()
-    if local_route[0] == "apn_failed" and prediction.intent_id in (1, 7, 11):
-        return local_route
     return BILLING_ROUTES.get(prediction.intent_id, ("unsupported", ()))
 
 

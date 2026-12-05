@@ -147,6 +147,20 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["intent"], "4")
                     self.assertEqual(result["checked"], [])
 
+    async def test_explicit_billing_routes_not_in_classifier_labels(self):
+        for phrase, result_type in [
+            ("Сколько пополнить?", "message"),
+            ("Какие доступны услуги?", "card"),
+            ("Настройки точки доступа не помогли", "handoff"),
+        ]:
+            with self.subTest(phrase=phrase), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+                agent, "classify", new_callable=AsyncMock
+            ) as classifier, patch.object(agent, "stand", new_callable=AsyncMock) as stand:
+                stand.return_value = profile()
+                self.assertEqual(events(await self.post(phrase))[-1]["type"], result_type)
+                classifier.assert_not_awaited()
+                stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+
     async def test_number_guard_runs_before_external_calls(self):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "classify", new_callable=AsyncMock
