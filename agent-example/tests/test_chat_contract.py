@@ -16,6 +16,28 @@ def events(response):
 
 
 class ChatContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_billing_retries_transient_get_and_never_retries_post(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(request.method)
+            if len(calls) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json=profile())
+
+        result = await agent.stand("GET", "/profile", "Bearer test", transport=httpx.MockTransport(handler))
+        self.assertIn("billing", result)
+        self.assertEqual(calls, ["GET", "GET"])
+        calls.clear()
+        with self.assertRaises(httpx.HTTPStatusError):
+            await agent.stand("POST", "/services/check", "Bearer test", transport=httpx.MockTransport(handler))
+        self.assertEqual(calls, ["POST"])
+
+    async def test_billing_invalid_response_is_not_used(self):
+        with self.assertRaises(ValueError):
+            await agent.stand("GET", "/profile", "Bearer test",
+                              transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})))
+
     async def asyncSetUp(self):
         env = patch.dict(os.environ, {"ENGINE_URL": "", "ENGINE_THRESHOLD": "0"})
         env.start()
@@ -29,6 +51,27 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         return await self.client.post(
             "/chat", headers={"Authorization": authorization}, json={"message": text, "history": []}
         )
+
+    async def test_chat_recovers_after_profile_503_and_calculates_exact_topup(self):
+        requests = []
+        original_stand = agent.stand
+
+        async def handler(request):
+            requests.append((request.method, request.url.path, request.headers["Authorization"]))
+            if len(requests) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json=profile(gb=0, unpaid=True, balances=("307",)))
+
+        async def stand(method, path, token):
+            return await original_stand(method, path, token, transport=httpx.MockTransport(handler))
+
+        with patch.object(agent, "stand", stand):
+            output = events(await self.post("Не работает интернет"))
+
+        self.assertEqual(requests, [("GET", "/profile", "Bearer subscriber-1")] * 2)
+        self.assertEqual([event["type"] for event in output], ["status", "status", "message"])
+        button = output[-1]["buttons"][0]
+        self.assertEqual((button["kind"], button["amount"]), ("topup", 193.01))
 
     async def test_missing_or_malformed_authorization_never_reads_billing(self):
         with patch.object(agent, "stand", new_callable=AsyncMock) as stand:

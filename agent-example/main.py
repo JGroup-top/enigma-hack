@@ -1,4 +1,5 @@
 """MOTIV chat entry point: SSE routing and read-only billing."""
+import asyncio
 import json
 import os
 import re
@@ -39,10 +40,26 @@ def sse(ev: dict) -> str:
 
 
 async def stand(method: str, path: str, token: str, **kw) -> dict:
-    async with httpx.AsyncClient(base_url=STAND_URL, timeout=15) as c:
-        r = await c.request(method, path, headers={"Authorization": token}, **kw)
-        r.raise_for_status()
-        return r.json()
+    # Повторять можно лишь чтение: повтор POST после таймаута способен создать действие дважды.
+    timeout = httpx.Timeout(12, connect=3, read=8, write=3, pool=3)
+    transport = kw.pop("transport", None)
+    async with httpx.AsyncClient(base_url=STAND_URL, timeout=timeout, transport=transport) as c:
+        for attempt in range(2 if method.upper() == "GET" else 1):
+            try:
+                r = await c.request(method, path, headers={"Authorization": token}, **kw)
+                if r.status_code in (502, 503, 504) and attempt == 0 and method.upper() == "GET":
+                    await asyncio.sleep(.2)
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                if not isinstance(data, dict) or (path == "/profile" and
+                    not isinstance(data.get("billing"), dict)):
+                    raise ValueError("Invalid billing response")
+                return data
+            except (httpx.TimeoutException, httpx.ConnectError):
+                if attempt or method.upper() != "GET":
+                    raise
+                await asyncio.sleep(.2)
 
 
 # Классы из files/intents.md. Остальные намерения пока не подключены.
