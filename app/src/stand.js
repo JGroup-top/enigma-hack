@@ -112,6 +112,7 @@ export const handoff = (payload) => call('/handoff', { method: 'POST', body: pay
 export const resetSubscriber = () => call('/reset', { method: 'POST' });
 // Ссылка на пополнение на нужную сумму. Платит человек на странице оплаты, не агент.
 export const createPaymentLink = (amount) => call('/payment/link', { method: 'POST', body: { amount } });
+export const getPaymentStatus = (paymentId) => call(`/payment/${encodeURIComponent(paymentId)}`);
 
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.

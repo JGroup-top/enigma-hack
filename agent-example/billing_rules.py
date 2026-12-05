@@ -1,4 +1,5 @@
 """Чистые правила МОТИВ: вход — профиль, выход — события чата. Нет запросов и действий."""
+from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import re
 from urllib.parse import urlsplit
@@ -243,9 +244,18 @@ class Billing:
             return message("В доступной детализации нет операций, по которым можно объяснить списание.",
                            [operator("Нет операций в доступной детализации.")])
         normalized = question.lower().replace("ё", "е")
+        requested_dates = {charge_date(m[0]) for m in CHARGE_DATE.finditer(normalized)}
+        without_dates = CHARGE_DATE.sub(" ", normalized)
         requested_amounts = {number(n) for n in re.findall(
-            r"(?<![\d.])(\d+(?:[,.]\d{1,2})?)\s*(?:₽|руб\w*|р\.)(?!\w)", normalized
+            r"(?<![\d.,])(\d+(?:[,.]\d{1,2})?)\s*(?:₽|руб\w*|р\.)(?!\w)", without_dates
         )}
+        if not requested_amounts:
+            match = re.search(
+                r"\b(?:списал\w*|снял\w*|сняли|удержал\w*)\s+(?:деньг\w*\s+)?"
+                r"(\d+(?:[,.]\d{1,2})?)(?![\d.,]|\s*(?:гб|гига|минут|смс|sms))", without_dates
+            )
+            if match:
+                requested_amounts.add(number(match[1]))
         candidates = []
         for op in ops:
             amount = number(op.get("price"))
@@ -257,31 +267,48 @@ class Billing:
             option = self.options.get(sid, {})
             label = text(op.get("name") or op.get("title") or op.get("description") or option.get("name"))
             date = text(op.get("date") or op.get("datetime"))
-            score = 0
-            if label and label.lower().replace("ё", "е") in normalized:
-                score += 2
-            if any(number(n) == abs(amount) for n in re.findall(r"(?<![\d.])\d+(?:[,.]\d{1,2})?(?!\d)", normalized)):
-                score += 1
-            if date and date in question:
-                score += 4
+            date_key = charge_date(date)
+            if requested_dates and (date_key is None or date_key not in requested_dates):
+                continue
+            score = 2 if label and label.lower().replace("ё", "е") in normalized else 0
             if not label:
                 label = {"fee": "Плата", "call": "Звонок", "sms": "SMS"}.get(op.get("type"), "Операция")
-            candidates.append((score, date, label, abs(amount), sid))
+            candidates.append((score, date_key or "", date, label, abs(amount), sid))
         if not candidates:
-            why = ("Не нашёл в детализации операции на указанную сумму." if requested_amounts
-                   else "В доступной детализации нет сумм списания.")
+            why = ("Не нашёл в детализации операции по указанной дате или сумме."
+                   if requested_dates or requested_amounts else "В доступной детализации нет сумм списания.")
             return message(why, [operator(why)])
-        best = max(item[0] for item in candidates)
+        # Сначала совпадение по названию, затем более свежие операции.
+        candidates.sort(key=lambda item: item[:2], reverse=True)
+        best = candidates[0][0]
         selected = [x for x in candidates if x[0] == best][:5]
-        rows = [(f"{label} · {date}" if date else label, rub(amount)) for _, date, label, amount, _ in selected]
+        rows = [(f"{label} · {date}" if date else label, rub(amount))
+                for _, _, date, label, amount, _ in selected]
         choices = {}
-        for _, _, _, _, sid in selected:
+        for _, _, _, _, _, sid in selected:
             offer = self.service(sid, "deactivate", observed_charge=True)
             if offer:
                 choices[sid] = offer
         if choices:
             rows.extend(("Отключение", desc) for desc, _ in choices.values())
         return card("Операции из детализации", rows, [button for _, button in choices.values()])
+
+
+CHARGE_DATE = re.compile(r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})(?!\d)")
+
+
+def charge_date(value):
+    match = CHARGE_DATE.search(value)
+    if not match:
+        return None
+    raw = match[0]
+    try:
+        if "." in raw:
+            day, month, year = map(int, raw.split("."))
+            return calendar_date(year, month, day).isoformat()
+        return calendar_date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return None
 
 
 def service_request(bill, message_text):
@@ -322,12 +349,12 @@ def route(question):
         return "apn_failed", set()
     if re.search(r"(?:не\s+(?:работа\w*|ловит|грузит)|пропал\w*|медленн\w*|нет\s+(?:мобильного\s+)?(?:интернет|инет|связи))", value) and re.search(r"интернет|инет|связ|мобильн|lte|трафик", value):
         return "internet", set()
-    if re.search(r"почему.*спис|за что.*спис|куда.*(?:деньг|спис)|детализац|оспор", value):
+    if re.search(r"(?:почему|за что).*(?:спис|снял|удерж)|куда.*(?:деньг|спис)|детализац|оспор", value):
         return "charges", set()
+    if re.search(r"(?:доступн|какие).*услуг", value) or re.search(r"какие.{0,50}(?:подключ|отключ)", value):
+        return "available", set()
     if re.search(r"подключ|отключ|активир|деактив|перезагруз\w*\s+тариф|отпис", value):
         return "service", set()
-    if re.search(r"(?:доступн|какие).*услуг", value):
-        return "available", set()
     if re.search(r"(?:пополн|сколько.*(?:внести|закинуть)|погасить)", value):
         return "topup", set()
     fields = set()

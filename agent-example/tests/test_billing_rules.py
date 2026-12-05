@@ -88,6 +88,25 @@ class BillingRulesTests(unittest.TestCase):
         self.assertEqual(card['rows'][0]['value'], '15,00 ₽')
         self.assertEqual([x['service_id'] for x in card['buttons']], [2102])
 
+    def test_charges_filter_explicit_dates_and_amounts(self):
+        p = profile()
+        p["detalization"] = {"operations": [
+            {"name": "Гороскоп дня", "price": "15.00", "date": "2026-12-01T10:00:00Z", "service_id": 2102},
+            {"name": "Абонплата", "price": 500, "date": "01.12.2026"},
+        ]}
+        bill = Billing(p)
+        for question in ("За что списали 777?", "Почему списали 03.12.2026?",
+                         "Почему списали 15 ₽ 03.12.2026?", "Почему списали 31.02.2026?"):
+            with self.subTest(question=question):
+                reply = bill.charges(question)
+                self.assertIn("Не нашёл", reply["text"])
+                self.assertNotIn("service", [button["kind"] for button in reply["buttons"]])
+        for question in ("За что списали 15?", "Почему списали 15 ₽ 01.12.2026?"):
+            with self.subTest(question=question):
+                reply = bill.charges(question)
+                self.assertEqual(reply["rows"][0]["value"], "15,00 ₽")
+                self.assertEqual(reply["buttons"][0]["service_id"], 2102)
+
     def test_buttons_require_profile_permissions_and_no_bulk(self):
         p = profile()
         b = Billing(p)
@@ -105,6 +124,7 @@ class BillingRulesTests(unittest.TestCase):
             ('Привет', 'clarify'), ('Не работает интернет', 'internet'),
             ('Настройки точки доступа не помогли', 'apn_failed'),
             ('Почему списали 15 ₽?', 'charges'), ('Подключить 3 ГБ', 'service'),
+            ('Какие услуги могу отключить?', 'available'),
             ('Тариф, баланс, остатки, дата списания', 'facts'), ('Верните деньги', 'handoff'),
             ('Баланс +7 (900) 000-00-11', 'number')]:
             self.assertEqual(route(phrase)[0], target)

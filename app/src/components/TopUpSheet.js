@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { getProfile, createPaymentLink, withToken } from '../stand';
+import { getProfile, createPaymentLink, getPaymentStatus, withToken } from '../stand';
 
 const PRESETS = [100, 300, 500, 1000];
 const money = (x) => Number(x).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -24,6 +24,28 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
     setBusy(true);
     try {
       setLink(await createPaymentLink(Math.round(value * 100) / 100));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const verify = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      const payment = await getPaymentStatus(link.payment_id);
+      if (payment?.status === 'paid') {
+        onDone(link);
+      } else if (payment?.status === 'expired') {
+        setLink(null);
+        setError('Срок ссылки истёк. Создайте новую ссылку.');
+      } else if (payment?.status === 'pending') {
+        setError('Стенд пока не подтвердил оплату. Повторите проверку позже.');
+      } else {
+        setError('Не удалось определить статус платежа. Повторите проверку позже.');
+      }
     } catch (e) {
       setError(e.message);
     } finally {
@@ -66,8 +88,11 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
             </div>
             <a className="btn-fill btn-block" style={{ textAlign: 'center', textDecoration: 'none' }}
               href={withToken(link.url)} target="_blank" rel="noopener noreferrer">Перейти к оплате</a>
+            {error && <div className="form-err">{error}</div>}
             <div className="sheet-btns">
-              <button className="btn-ghost" style={{ flex: 1 }} onClick={() => onDone(link)}>Я оплатил(а)</button>
+              <button className="btn-ghost" style={{ flex: 1 }} disabled={busy} onClick={verify}>
+                {busy ? 'Проверяем оплату…' : 'Проверить оплату'}
+              </button>
               <button className="btn-ghost" onClick={onClose}>Закрыть</button>
             </div>
           </>

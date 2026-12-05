@@ -17,7 +17,7 @@ def events(response):
 
 class ChatContractTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        env = patch.dict(os.environ, {"ENGINE_URL": "", "ENGINE_CONFIDENCE_THRESHOLD": "0"})
+        env = patch.dict(os.environ, {"ENGINE_URL": "", "ENGINE_THRESHOLD": "0"})
         env.start()
         self.addCleanup(env.stop)
         self.client = httpx.AsyncClient(
@@ -33,7 +33,8 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_or_malformed_authorization_never_reads_billing(self):
         with patch.object(agent, "stand", new_callable=AsyncMock) as stand:
             missing = await self.client.post("/chat", json={"message": "Баланс?"})
-            self.assertEqual(missing.status_code, 422)
+            self.assertEqual(missing.status_code, 401)
+            self.assertEqual(missing.headers["www-authenticate"], "Bearer")
             self.assertEqual((await self.post(authorization="Basic invalid")).status_code, 401)
             stand.assert_not_awaited()
 
@@ -102,19 +103,23 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_engine_to_billing_through_chat(self):
         # Реальный адаптер, подставленный HTTP-ответ движка и профиль без сети.
+        threshold_seen = []
+
         async def engine_request(request):
             self.assertEqual(request.method, "POST")
             self.assertEqual(request.url.path, "/api/classify")
             self.assertEqual(json.loads(request.content), {"text": "Страницы не открываются"})
+            self.assertEqual(threshold_seen, [0.8])
             self.assertTrue(request.headers["Authorization"].startswith("Basic "))
             self.assertNotIn("subscriber-1", str(request.headers))
             return httpx.Response(200, json={"intentId": 1, "decision": "self", "confidence": 95})
 
         async def classifier(text, history, *, threshold):
+            threshold_seen.append(threshold)
             return await classify(text, history, threshold=threshold, username="test", password="test",
                                   transport=httpx.MockTransport(engine_request))
 
-        with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_CONFIDENCE_THRESHOLD": "0.8"}):
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_THRESHOLD": "0.8"}):
             with patch.object(agent, "classify", classifier), patch.object(
                 agent, "stand", new_callable=AsyncMock
             ) as stand:
@@ -160,6 +165,59 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events(await self.post(phrase))[-1]["type"], result_type)
                 classifier.assert_not_awaited()
                 stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+
+    async def test_explicit_multifield_query_preserves_facts_and_ignore_demo_mode(self):
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "classify", new_callable=AsyncMock
+        ) as classifier, patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(
+            agent, "INTERNET_DEMO_MODE", "fixture"
+        ):
+            stand.return_value = profile(regional=True)
+            result = events(await self.post("Тариф, баланс, остатки, дата списания"))[-1]
+            self.assertEqual([row["label"] for row in result["rows"]],
+                             ["Тариф", "Абонплата", "Баланс", "Следующее списание", "Гб"])
+            result = events(await self.post("Не работает интернет"))[-1]
+            self.assertIn("белые списки", result["text"])
+            self.assertEqual(stand.await_count, 2)
+            result = events(await self.post("/demo-internet"))[-1]
+            self.assertIn("не данные абонента", result["title"])
+            self.assertEqual(stand.await_count, 2)
+            classifier.assert_not_awaited()
+
+    async def test_all_eight_internet_reasons_through_sse(self):
+        cases = [
+            ({"regional": True, "ids": (2207,), "gb": 0}, "белые списки", "link"),
+            ({"ids": (1244, 2208), "gb": 0, "unpaid": True}, "охлаждения", "link"),
+            ({"gb": 0, "unpaid": True, "balances": ("307",)}, "193,01 ₽", "topup"),
+            ({"gb": 0, "ids": (), "balances": ("-2",)}, "0 ГБ", "service"),
+            ({"ids": (2027,), "balances": ("-2",)}, "12,00 ₽", "topup"),
+            ({"ids": (2027,)}, "Не подключена", "service"),
+            ({"ids": (1244, 2027)}, "Активен", "service"),
+            ({}, "APN", "reply"),
+        ]
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "MOTIV_COOLDOWN_URL":
+                                     "https://example.motivtelecom.ru/test-only"}), patch.object(
+            agent, "classify", new_callable=AsyncMock
+        ) as classifier, patch.object(agent, "stand", new_callable=AsyncMock) as stand:
+            for fixture, fragment, button in cases:
+                with self.subTest(fragment=fragment):
+                    stand.reset_mock()
+                    stand.return_value = profile(**fixture)
+                    result = events(await self.post("Не работает интернет"))
+                    self.assertEqual([e["type"] for e in result], ["status", "status", "message"])
+                    self.assertIn(fragment, result[-1]["text"])
+                    self.assertEqual(result[-1]["buttons"][0]["kind"], button)
+                    stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+            classifier.assert_not_awaited()
+
+    async def test_operator_and_invalid_profile(self):
+        with patch.object(agent, "stand", new_callable=AsyncMock) as stand:
+            handoff = events(await self.post("Хочу перенести номер"))[-1]
+            self.assertEqual(handoff["type"], "handoff")
+            self.assertEqual(handoff["checked"], [])
+            stand.assert_not_awaited()
+            stand.return_value = {"message": "unexpected format"}
+            self.assertEqual(events(await self.post())[-1]["type"], "error")
 
     async def test_number_guard_runs_before_external_calls(self):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
