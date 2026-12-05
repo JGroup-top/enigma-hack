@@ -16,6 +16,28 @@ def events(response):
 
 
 class ChatContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_billing_retries_transient_get_and_never_retries_post(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(request.method)
+            if len(calls) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json=profile())
+
+        result = await agent.stand("GET", "/profile", "Bearer test", transport=httpx.MockTransport(handler))
+        self.assertIn("billing", result)
+        self.assertEqual(calls, ["GET", "GET"])
+        calls.clear()
+        with self.assertRaises(httpx.HTTPStatusError):
+            await agent.stand("POST", "/services/check", "Bearer test", transport=httpx.MockTransport(handler))
+        self.assertEqual(calls, ["POST"])
+
+    async def test_billing_invalid_response_is_not_used(self):
+        with self.assertRaises(ValueError):
+            await agent.stand("GET", "/profile", "Bearer test",
+                              transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})))
+
     async def asyncSetUp(self):
         env = patch.dict(os.environ, {"ENGINE_URL": "", "ENGINE_CONFIDENCE_THRESHOLD": "0"})
         env.start()
