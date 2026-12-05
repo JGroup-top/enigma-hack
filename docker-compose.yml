@@ -1,5 +1,6 @@
-# Запуск одной командой: cp .env.example .env  (впишите доступ команды)  &&  docker compose up --build
-# Приложение: http://localhost:3000   Пример агента: http://localhost:8000/docs
+# cp .env.example .env; укажите доступы стенда и ENGINE_ADMIN_PASSWORD.
+# Корпус: ai-engine/corpus.jsonl, собранный из CSV через build_corpus.py.
+# docker compose up --build
 services:
   app:
     build:
@@ -11,9 +12,13 @@ services:
         # Адрес агента так, как его видит БРАУЗЕР (не имя сервиса в docker-сети)
         REACT_APP_AGENT_URL: ${AGENT_PUBLIC_URL:-http://localhost:8000/chat}
     ports: ["3000:80"]
+    depends_on:
+      agent:
+        condition: service_started
 
-  agent:   # замените своим агентом
-    build: ./agent-example
+  agent:
+    build:
+      context: ./agent-example
     environment:
       STAND_URL: ${STAND_URL}
       MOTIV_COOLDOWN_URL: ${MOTIV_COOLDOWN_URL:-}
@@ -21,8 +26,39 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-}
-      ENGINE_URL: ${ENGINE_URL:-}
-      ENGINE_ADMIN_USER: ${ENGINE_ADMIN_USER:-}
-      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:-}
+      GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:-}
+      GIGACHAT_SCOPE: ${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}
+      GIGACHAT_CA_PEM: ${GIGACHAT_CA_PEM:-}
+      INTERNET_DEMO_MODE: ${INTERNET_DEMO_MODE:-}
+      ENGINE_URL: http://engine:8081
+      ENGINE_ADMIN_USER: ${ENGINE_ADMIN_USER:-admin}
+      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:?Set ENGINE_ADMIN_PASSWORD in .env}
       ENGINE_THRESHOLD: ${ENGINE_THRESHOLD:-0}
     ports: ["8000:8000"]
+    depends_on:
+      engine:
+        condition: service_healthy
+
+  engine:
+    build:
+      context: ./ai-engine
+    environment:
+      ENGINE_MODE: corpus
+      CORPUS_PATH: /corpus/corpus.jsonl
+      MODEL_PATH: /data/enigma-model.joblib
+      ENGINE_ADMIN_USER: ${ENGINE_ADMIN_USER:-admin}
+      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:?Set ENGINE_ADMIN_PASSWORD in .env}
+    volumes:
+      - ./ai-engine/corpus.jsonl:/corpus/corpus.jsonl:ro
+      - engine-model:/data
+    ports:
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request,sys; status=json.load(urllib.request.urlopen('http://localhost:8081/health', timeout=2)); sys.exit(0 if status.get('modelReady') else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  engine-model:

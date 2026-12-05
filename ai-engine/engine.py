@@ -189,7 +189,64 @@ def train_once():
         print(f"trained {version}: {len(train)} confirmed train, {len(validation)} holdout, F1={macro_f1}",flush=True)
         return True
 
+def train_corpus_once():
+    """Train Dot v8 from the exported, fixed-split corpus without the labeling-site DB."""
+    global MODEL, LATEST, LAST_ERROR
+    corpus_path = Path(os.getenv("CORPUS_PATH", str(HERE / "corpus.jsonl")))
+    if not corpus_path.is_file():
+        raise RuntimeError(f"Нет корпуса {corpus_path}; соберите его через build_corpus.py")
+    rows = [json.loads(line) for line in corpus_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    train = [row for row in rows if row["split"] == "train"]
+    validation = [row for row in rows if row["split"] == "holdout"]
+    if not train or not validation or {row["group_id"] for row in train} & {row["group_id"] for row in validation}:
+        raise ValueError("Корпус пуст или пересекаются группы train и holdout")
+    mark = hashlib.sha256(corpus_path.read_bytes() + b"dot-v8" + b"".join(
+        (HERE / name).read_bytes() for name in ("seeds.json", "seeds_extra.json", "seeds_contrast.json", "dot_model.py")
+    )).hexdigest()
+    version = "dot-v8-corpus-" + mark[:12]
+    if MODEL_PATH.exists():
+        saved = joblib.load(MODEL_PATH)
+        if saved.get("version") == version:
+            with MODEL_LOCK:
+                MODEL = saved["model"]
+                LATEST = saved.get("latest")
+                LAST_ERROR = None
+            return False
+    from train_experiment import read_seeds
+    from train_experiment_v2 import normalize
+    from dot_model import DotClassifier
+    occupied = {normalize(row["text"]) for row in rows}
+    extra = [row for row in read_seeds(HERE / "seeds_extra.json") if normalize(row["text"]) not in occupied]
+    occupied.update(normalize(row["text"]) for row in SEEDS + extra)
+    contrast = []
+    for row in read_seeds(HERE / "seeds_contrast.json"):
+        key = normalize(row["text"])
+        if key not in occupied:
+            contrast.append(row)
+            occupied.add(key)
+    real = [{"text": row["text"], "intent_id": row["intent_id"], "decision": row["decision"]} for row in train]
+    model = DotClassifier(real, SEEDS + extra + contrast, len(SEEDS) + len(extra), policy_decision, INTENTS)
+    predicted = model.predict([row["text"] for row in validation])
+    truth = [row["intent_id"] for row in validation]
+    macro_f1, accuracy = metric(truth, [row["intentId"] for row in predicted])
+    latest = {"version": version, "training_count": len(train), "seed_count": len(SEEDS) + len(extra) + len(contrast),
+              "holdout_count": len(validation), "supported_classes": len(set(truth)), "macro_f1": macro_f1,
+              "accuracy": accuracy, "decision_accuracy": float(accuracy_score(
+                  [row["decision"] for row in validation], [row["decision"] for row in predicted])),
+              "delta_macro_f1": None, "created_at": now()}
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = MODEL_PATH.with_name(MODEL_PATH.name + ".tmp")
+    joblib.dump({"model": model, "version": version, "latest": latest}, temporary)
+    os.replace(temporary, MODEL_PATH)
+    with MODEL_LOCK:
+        MODEL, LATEST, LAST_ERROR = model, latest, None
+    print(f"trained {version}: {len(train)} train, {len(validation)} holdout, F1={macro_f1}", flush=True)
+    return True
+
 def status():
+    if os.getenv("ENGINE_MODE") == "corpus":
+        return {"latest": LATEST, "history": [LATEST] if LATEST else [], "uncertain": [],
+                "error": LAST_ERROR, "classes": INTENTS, "training": None}
     if not DB_PATH.exists(): return {"error":"База сайта ещё не создана","latest":None,"history":[],"training":COORDINATOR.status() if COORDINATOR else None}
     with connect() as con:
         init_tables(con)
@@ -223,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
         return False
     def do_GET(self):
         path=urlparse(self.path).path
-        if path=="/health":return self.send(200,{"ok":DB_PATH.exists(),"modelReady":MODEL is not None})
+        if path=="/health":return self.send(200,{"ok":MODEL is not None if os.getenv("ENGINE_MODE") == "corpus" else DB_PATH.exists(),"modelReady":MODEL is not None})
         if not self.require_admin():return
         if path=="/api/status":return self.send(200,status())
         if path!="/":return self.send(404,{"error":"not found"})
@@ -285,6 +342,11 @@ def restore_model():
     global MODEL, LATEST
     if not MODEL_PATH.exists(): return
     saved = joblib.load(MODEL_PATH)
+    if os.getenv('ENGINE_MODE') == 'corpus':
+        with MODEL_LOCK:
+            MODEL = saved["model"]
+            LATEST = saved.get("latest")
+        return
     if os.getenv('ENGINE_MODE') == 'dot' and not saved['version'].startswith('dot-v8-'):
         return
     with MODEL_LOCK: MODEL = saved["model"]
@@ -296,7 +358,8 @@ def restore_model():
 
 if __name__=="__main__":
     if len(sys.argv)>1 and sys.argv[1]=="once":
-        train_once();print(json.dumps(status(),ensure_ascii=False,indent=2))
+        (train_corpus_once if os.getenv("ENGINE_MODE") == "corpus" else train_once)()
+        print(json.dumps(status(),ensure_ascii=False,indent=2))
     elif len(sys.argv)>1 and sys.argv[1]=="serve":
         if not os.getenv("ENGINE_ADMIN_USER") or not os.getenv("ENGINE_ADMIN_PASSWORD"):
             raise RuntimeError("ENGINE_ADMIN_USER and ENGINE_ADMIN_PASSWORD required")
@@ -307,7 +370,12 @@ if __name__=="__main__":
             COORDINATOR=distributed.Coordinator(sys.modules[__name__])
         try: restore_model()
         except Exception as e: print(f"model restore error: {e}", flush=True)
-        if COORDINATOR:
+        if os.getenv("ENGINE_MODE") == "corpus":
+            try: train_corpus_once()
+            except Exception as e:
+                LAST_ERROR = str(e)
+                print(f"corpus training error: {e}", flush=True)
+        elif COORDINATOR:
             def scheduler():
                 while True:
                     try: COORDINATOR.prepare()

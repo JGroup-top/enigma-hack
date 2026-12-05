@@ -7,3 +7,4 @@
 *.py[cod]
 ai-engine/corpus.jsonl
 ai-engine/submission.csv
+data/
