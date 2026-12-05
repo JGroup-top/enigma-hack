@@ -76,6 +76,12 @@ def read_cards(con):
 
 def fingerprint(cards):
     values = [(c["id"], c["body"], c["source"], c["label"], c["holdout"]) for c in cards]
+    mode = os.getenv('ENGINE_MODE', 'distributed')
+    if mode == 'dot':
+        values.append(('model', 'v8-request-hybrid',
+                       hashlib.sha256(b''.join((HERE / name).read_bytes() for name in
+                                       ('seeds.json', 'seeds_extra.json', 'seeds_contrast.json',
+                                        'dot_model.py', 'train_generations.py', 'train_experiment_v2.py'))).hexdigest()))
     return hashlib.sha256(json.dumps(values,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
 def make_model(target):
@@ -127,7 +133,8 @@ def train_once():
         if not cards: raise RuntimeError("В базе пока нет карточек")
         mark = fingerprint(cards)
         previous = con.execute("SELECT * FROM model_runs ORDER BY created_at DESC LIMIT 1").fetchone()
-        if previous and previous["fingerprint"] == mark and MODEL_PATH.exists():
+        if previous and previous["fingerprint"] == mark and MODEL_PATH.exists() and (
+                os.getenv('ENGINE_MODE') != 'dot' or previous['version'].startswith('dot-v8-')):
             with MODEL_LOCK:
                 LATEST = dict(previous)
                 LAST_ERROR = None
@@ -135,10 +142,27 @@ def train_once():
         confirmed = [c for c in cards if c["label"] is not None]
         train = [c for c in confirmed if not c["holdout"]]
         validation = [c for c in confirmed if c["holdout"]]
-        samples = SEEDS + [{"text":c["body"],"intent_id":c["label"][0],"decision":c["label"][1]} for c in train]
-        model = Classifier(samples)
+        real = [{"text":c["body"],"intent_id":c["label"][0],"decision":c["label"][1]} for c in train]
+        seeds = SEEDS
+        if os.getenv('ENGINE_MODE') == 'dot':
+            from train_experiment import read_seeds
+            from train_experiment_v2 import normalize
+            from dot_model import DotClassifier
+            occupied = {normalize(c['body']) for c in cards}
+            extra = [s for s in read_seeds(HERE / 'seeds_extra.json') if normalize(s['text']) not in occupied]
+            occupied.update(normalize(s['text']) for s in SEEDS + extra)
+            contrast = []
+            for sample in read_seeds(HERE / 'seeds_contrast.json'):
+                key = normalize(sample['text'])
+                if key not in occupied:
+                    contrast.append(sample)
+                    occupied.add(key)
+            seeds = SEEDS + extra + contrast
+            model = DotClassifier(real, seeds, len(SEEDS) + len(extra), policy_decision, INTENTS)
+        else:
+            model = Classifier(seeds + real)
         results = model.predict([c["body"] for c in cards])
-        version = "v" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + mark[:8]
+        version = ("dot-v8-" if os.getenv('ENGINE_MODE') == 'dot' else "v") + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + mark[:8]
         by_id = {c["id"]:r for c,r in zip(cards,results)}
         truth = [c["label"][0] for c in validation]
         predicted = [by_id[c["id"]]["intentId"] for c in validation]
@@ -155,7 +179,7 @@ def train_once():
         temporary = MODEL_PATH.with_name(MODEL_PATH.name + ".tmp")
         joblib.dump({"model":model,"version":version}, temporary)
         with con:
-            con.execute("INSERT INTO model_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",(version,mark,now(),len(train),len(SEEDS),len(validation),len(set(truth)),macro_f1,accuracy,decision_accuracy,prev_f1,delta))
+            con.execute("INSERT INTO model_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",(version,mark,now(),len(train),len(seeds),len(validation),len(set(truth)),macro_f1,accuracy,decision_accuracy,prev_f1,delta))
             con.executemany("INSERT INTO predictions (card_id,model_version,intent_id,decision,confidence,created_at) VALUES (?,?,?,?,?,?)",[(c["id"],version,r["intentId"],r["decision"],r["confidence"],now()) for c,r in zip(cards,results)])
         os.replace(temporary, MODEL_PATH)
         with MODEL_LOCK:
@@ -261,6 +285,8 @@ def restore_model():
     global MODEL, LATEST
     if not MODEL_PATH.exists(): return
     saved = joblib.load(MODEL_PATH)
+    if os.getenv('ENGINE_MODE') == 'dot' and not saved['version'].startswith('dot-v8-'):
+        return
     with MODEL_LOCK: MODEL = saved["model"]
     if DB_PATH.exists():
         with connect() as con:
