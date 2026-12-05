@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from build_corpus import build, holdout, load
+from build_corpus import attach_topics, build, holdout, load
 
 
 class CorpusTests(unittest.TestCase):
@@ -26,6 +26,16 @@ class CorpusTests(unittest.TestCase):
             labels.write_text('id,intent_id,decision\nm001,,\n', encoding="utf-8")
             with self.assertRaises(ValueError):
                 load(messages, labels)
+
+    def test_topic_must_be_reviewed_and_match_human_label(self):
+        rows = build({"m001": "Баланс?"}, {"m001": (15, "self")})
+        with tempfile.TemporaryDirectory() as directory:
+            topics = Path(directory) / "topics.csv"
+            topics.write_text("id,topic,intent_id,kind,reviewed\nm001,Остаток денег,4,typical,yes\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                attach_topics(rows, topics)
+            topics.write_text("id,topic,intent_id,kind,reviewed\nm001,Остаток денег,15,typical,yes\n", encoding="utf-8")
+            self.assertEqual(attach_topics(rows, topics)[0]["topic"], "Остаток денег")
 
 
 if __name__ == "__main__":
