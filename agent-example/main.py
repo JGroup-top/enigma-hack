@@ -11,6 +11,7 @@ import json
 import os
 
 import httpx
+from classifier import classify
 from fastapi import FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -45,6 +46,14 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
 
 async def handle(msg: ChatIn, token: str):
     """Асинхронный генератор событий. Здесь будет ваш агент."""
+    yield {"type": "status", "label": "Определяю тему обращения…"}
+    result = await classify(msg.message, msg.history, threshold=float(os.getenv("ENGINE_THRESHOLD", "0.18")))
+    if result.decision == "clarify":
+        yield {"type": "message", "text": "Уточните, пожалуйста, что именно произошло и какой результат вы хотите получить?"}
+        return
+    if result.decision == "handoff":
+        yield {"type": "message", "text": "Для решения этого вопроса обратитесь к специалисту поддержки оператора."}
+        return
     yield {"type": "status", "label": "Получаю данные абонента…"}
     profile = await stand("GET", "/profile", token)
     yield {"type": "status", "label": "Ищу в базе знаний…"}
