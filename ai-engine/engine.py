@@ -66,10 +66,16 @@ def read_cards(con):
             if counts[winner] / len(card_votes) >= .8: label = winner
         card["label"] = label
         card["holdout"] = holdout(card)
+    from build_corpus import group_splits
+    # Apply the same grouping as the exported corpus, including unlabelled cards.
+    split_rows = group_splits([{"id": card["id"], "text": card["body"],
+                               "split": "holdout" if card["holdout"] else "train"} for card in cards])
+    for card, split_row in zip(cards, split_rows):
+        card["holdout"] = split_row["split"] == "holdout"
     return cards
 
 def fingerprint(cards):
-    values = [(c["id"], c["body"], c["source"], c["label"]) for c in cards]
+    values = [(c["id"], c["body"], c["source"], c["label"], c["holdout"]) for c in cards]
     return hashlib.sha256(json.dumps(values,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
 def make_model(target):
