@@ -33,7 +33,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         async def stand(method, path, token, **kwargs):
             calls.append((method, path, token))
             if path == '/profile':
-                return {'owner': {'full_name': 'Тестовый абонент'}}
+                return {'billing': {'balance': [{'sum': '123.45'}]}}
             return {'results': [{'title': 'Баланс', 'text': 'Данные теста'}]}
 
         async def llm(messages):
@@ -45,8 +45,9 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.headers['content-type'].startswith('text/event-stream'))
         self.assertEqual(events(response)[0]['type'], 'status')
-        self.assertEqual(events(response)[-1]['type'], 'message')
-        self.assertEqual([path for _, path, _ in calls], ['/profile', '/kb/search'])
+        self.assertEqual(events(response)[-1]['type'], 'card')
+        self.assertEqual(events(response)[-1]['rows'][0]['value'], '123,45 ₽')
+        self.assertEqual([path for _, path, _ in calls], ['/profile'])
         self.assertTrue(all(token == 'Bearer subscriber-1' for _, _, token in calls))
 
     async def test_stand_failure_is_error_event(self):
@@ -63,7 +64,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         async def stand(method, path, token, **kwargs):
             await asyncio.sleep(0)
             seen.append((path, token))
-            return {'owner': {'full_name': token}} if path == '/profile' else {'results': []}
+            return {'billing': {'balance': [{'sum': 12 if token.endswith('one') else 34}]}}
 
         async def llm(messages):
             return 'Ответ'
@@ -71,7 +72,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(agent, 'stand', stand), patch.object(agent, 'llm', llm):
             responses = await asyncio.gather(*(self.client.post('/chat', headers={'Authorization': f'Bearer {token}'}, json={'message': 'Баланс?'}) for token in ('one', 'two')))
         self.assertEqual({token for _, token in seen}, {'Bearer one', 'Bearer two'})
-        self.assertTrue(all(events(response)[-1]['type'] == 'message' for response in responses))
+        self.assertEqual([events(r)[-1]['rows'][0]['value'] for r in responses], ['12,00 ₽', '34,00 ₽'])
 
 
 if __name__ == '__main__':
