@@ -1,22 +1,16 @@
-"""Пример бэкенда агента: показывает протокол «приложение ↔ агент ↔ стенд». Кейс НЕ решает.
-
-    POST /chat  {message, history}  Authorization: Bearer <токен абонента>  →  SSE-поток событий
-    POST /chat/proactive            (необязательно) подсказка на главном экране
-
-Замените handle() своей логикой: классификатор намерений, правила диагностики, LLM и т. д.
-Токен абонента пробрасывается на стенд как есть — агент видит только этого абонента.
-Модель — ваша: любая с OpenAI-совместимым интерфейсом (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL в .env).
-"""
+"""MOTIV chat entry point: SSE routing and read-only billing."""
 import json
 import os
+import re
 
 import httpx
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from billing_rules import Billing, respond, route, safe_url
+from classifier import classify
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
@@ -25,7 +19,7 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
 
-app = FastAPI(title="Пример агента")
+app = FastAPI(title="Агент МОТИВ")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -45,10 +39,49 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
         return r.json()
 
 
+# Классы из files/intents.md. Остальные намерения пока не подключены.
+BILLING_ROUTES = {
+    1: ("internet", ()), 2: ("facts", ("tariff",)), 4: ("charges", ()),
+    7: ("internet", ()), 9: ("service", ()), 12: ("facts", ("date",)),
+    13: ("facts", ("packs",)), 14: ("service", ()), 15: ("facts", ("balance",)),
+}
+
+
+async def select_route(msg: ChatIn, local_route):
+    # Явные сценарии биллинга, для которых у модели нет отдельной метки.
+    if local_route[0] in {"topup", "available", "apn_failed"}:
+        return local_route
+    if not os.getenv("ENGINE_URL", "").strip():
+        return local_route
+    try:
+        threshold = float(os.getenv("ENGINE_CONFIDENCE_THRESHOLD", "0"))
+    except ValueError:
+        return "clarify", ()
+    prediction = await classify(msg.message, msg.history, threshold=threshold)
+    if prediction.decision == "handoff":
+        return "handoff", (prediction.intent_id,)
+    if prediction.decision != "self" or prediction.intent_id == 0:
+        return "clarify", ()
+    return BILLING_ROUTES.get(prediction.intent_id, ("unsupported", ()))
+
+
 async def handle(msg: ChatIn, token: str):
-    intent, fields = route(msg.message)
-    if intent in {"clarify", "number"}:
+    local_route = route(msg.message)
+    if local_route[0] == "number":
+        yield respond(None, "number", msg.message)
+        return
+    yield {"type": "status", "label": "Проверяю запрос…"}
+    intent, fields = await select_route(msg, local_route)
+    if intent == "clarify":
         yield respond(None, intent, msg.message)
+        return
+    if intent == "handoff":
+        yield {"type": "handoff", "intent": str(fields[0]) if fields else "operator_request",
+               "question": msg.message, "checked": [],
+               "summary": "Вопрос требует оператора; действие не выполнялось."}
+        return
+    if intent == "unsupported":
+        yield {"type": "message", "text": "Этот вопрос пока не могу обработать. Уточните, что нужно проверить по тарифу, балансу или интернету."}
         return
     yield {"type": "status", "label": "Проверяю данные биллинга…"}
     profile = await stand("GET", "/profile", token)
@@ -79,16 +112,20 @@ async def llm(messages: list[dict]) -> str:
 
 @app.post("/chat")
 async def chat(body: ChatIn, authorization: str = Header(...)):
+    if not re.fullmatch(r"Bearer [^\s]+", authorization, re.IGNORECASE):
+        raise HTTPException(status_code=401, detail="Требуется Bearer-токен.")
+
     async def stream():
         try:
             async for ev in handle(body, authorization):
                 yield sse(ev)
-        except httpx.HTTPStatusError as e:   # ошибка стенда (ошибки модели приходят как RuntimeError из llm())
+        except httpx.HTTPStatusError as e:
             err = "Сессия истекла. Войдите снова." if e.response.status_code == 401 else "Биллинг временно недоступен. Попробуйте позже."
             yield sse({"type": "error", "text": err})
         except (httpx.RequestError, ValueError, TypeError):
             yield sse({"type": "error", "text": "Не удалось получить данные биллинга. Попробуйте позже."})
-    return StreamingResponse(stream(), media_type="text/event-stream")
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/chat/proactive")
