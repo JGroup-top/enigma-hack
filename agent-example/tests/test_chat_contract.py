@@ -2,12 +2,15 @@ import asyncio
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
-SPEC = importlib.util.spec_from_file_location('agent_main', Path(__file__).resolve().parents[1] / 'main.py')
+AGENT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(AGENT_DIR))
+SPEC = importlib.util.spec_from_file_location('agent_main', AGENT_DIR / 'main.py')
 agent = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(agent)
 
@@ -26,6 +29,68 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_authorization(self):
         response = await self.client.post('/chat', json={'message': 'Баланс?'})
         self.assertEqual(response.status_code, 422)
+
+    async def internet_demo(self, mode, llm):
+        stand = AsyncMock()
+        with patch.object(agent, 'INTERNET_DEMO_MODE', mode), patch.object(agent, 'llm', llm), patch.object(agent, 'stand', stand):
+            response = await self.client.post(
+                '/chat',
+                headers={'Authorization': 'Bearer subscriber-1'},
+                json={'message': 'Не работает интернет?'},
+            )
+        stand.assert_not_awaited()
+        self.assertEqual(response.status_code, 200)
+        stream = events(response)
+        self.assertEqual(stream[0]['type'], 'status')
+        self.assertEqual(stream[-2]['type'], 'message')
+        self.assertIn('авиарежим', stream[-2]['text'])
+        self.assertEqual(stream[-1]['type'], 'card')
+        self.assertEqual(stream[-1]['rows'][0]['value'], '193,01 ₽')
+        self.assertEqual(stream[-1]['buttons'], [
+            {'kind': 'topup', 'label': 'Пополнить на 193,01 ₽', 'amount': 193.01},
+        ])
+        return stream[-2]['text']
+
+    async def test_internet_fixture_does_not_call_model(self):
+        llm = AsyncMock()
+        await self.internet_demo('fixture', llm)
+        llm.assert_not_awaited()
+
+    async def test_internet_model_can_generate_verified_paraphrase(self):
+        explanation = 'Интернет не работает, потому что трафик закончился, а плата за тариф пока не списалась.'
+        llm = AsyncMock(return_value=explanation)
+        text = await self.internet_demo('model', llm)
+        self.assertTrue(text.startswith(explanation))
+        llm.assert_awaited_once()
+        prompt = llm.await_args.args[0]
+        self.assertIn('Пакет интернета исчерпан', prompt[1]['content'])
+        self.assertIn('Абонентская плата не списалась', prompt[1]['content'])
+
+    async def test_internet_model_accepts_observed_live_wording(self):
+        for subject in ('Интернет-трафик', 'Интернет-пакет'):
+            with self.subTest(subject=subject):
+                explanation = f'{subject} исчерпан. Абонентская плата не списана.'
+                text = await self.internet_demo('model', AsyncMock(return_value=explanation))
+                self.assertTrue(text.startswith(explanation))
+
+    async def test_internet_model_uses_template_for_bad_response(self):
+        bad_responses = (
+            'Абонплата не списалась, а пакет интернета закончился. Пополните на 200 ₽.',
+            'Абонплата списалась, а пакет интернета закончился.',
+            'Интернет перестал работать, потому что пакет услуг закончился, а оплата не была снята автоматически.',
+            'Пакет интернета закончился.',
+            '',
+        )
+        for answer in bad_responses:
+            with self.subTest(answer=answer):
+                text = await self.internet_demo('model', AsyncMock(return_value=answer))
+                self.assertEqual(text, 'Абонплата не списалась, а пакет интернета закончился. '
+                                       'После пополнения включите и выключите авиарежим.')
+
+    async def test_internet_model_uses_template_on_timeout(self):
+        llm = AsyncMock(side_effect=TimeoutError)
+        text = await self.internet_demo('model', llm)
+        self.assertTrue(text.startswith('Абонплата не списалась, а пакет интернета закончился.'))
 
     async def test_status_and_message_with_request_token(self):
         calls = []

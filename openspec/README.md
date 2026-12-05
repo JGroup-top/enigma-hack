@@ -15,4 +15,6 @@
 
 ## Запуск тестов агента
 
-Установить зависимости из `team-kit/agent-example/requirements.txt`, затем выполнить из корня проекта `python3 -m unittest discover -s team-kit/agent-example/tests -v`.
+Из корня клона установите зависимости командой
+`python -m pip install -r agent-example/requirements.txt`, затем запустите
+`python -m unittest discover -s agent-example/tests -v`.

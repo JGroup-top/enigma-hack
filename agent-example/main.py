@@ -11,17 +11,30 @@ import json
 import os
 
 import httpx
+from gigachat_client import GigaChatClient
+from internet_demo import internet_demo_events
 from fastapi import FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
+INTERNET_DEMO_MODE = os.getenv("INTERNET_DEMO_MODE", "")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
 # Меняется тремя переменными в .env: адрес API (…/v1), ключ и имя модели.
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
+GIGACHAT_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS", "")
+gigachat = (
+    GigaChatClient(
+        GIGACHAT_CREDENTIALS,
+        os.getenv("GIGACHAT_SCOPE") or "GIGACHAT_API_PERS",
+        os.getenv("GIGACHAT_CA_PEM", ""),
+    )
+    if GIGACHAT_CREDENTIALS
+    else None
+)
 
 app = FastAPI(title="Пример агента")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -45,6 +58,14 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
 
 async def handle(msg: ChatIn, token: str):
     """Асинхронный генератор событий. Здесь будет ваш агент."""
+    if (
+        INTERNET_DEMO_MODE in {"fixture", "model"}
+        and msg.message.strip().casefold().rstrip(".!?") == "не работает интернет"
+    ):
+        explain = llm if INTERNET_DEMO_MODE == "model" else None
+        async for event in internet_demo_events(explain):
+            yield event
+        return
     yield {"type": "status", "label": "Получаю данные абонента…"}
     profile = await stand("GET", "/profile", token)
     yield {"type": "status", "label": "Ищу в базе знаний…"}
@@ -65,6 +86,8 @@ async def handle(msg: ChatIn, token: str):
 
 async def llm(messages: list[dict]) -> str:
     """Вызов вашей модели (OpenAI-совместимый /chat/completions). Замените, если у модели другой API."""
+    if gigachat is not None:
+        return await gigachat.complete(LLM_MODEL or "GigaChat-2", messages)
     if not LLM_BASE_URL or not LLM_MODEL:
         raise RuntimeError("Модель не настроена: задайте LLM_BASE_URL, LLM_API_KEY и LLM_MODEL в .env")
     headers = {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
