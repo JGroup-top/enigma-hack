@@ -16,6 +16,10 @@ services:
     build: ./agent-example
     environment:
       STAND_URL: ${STAND_URL}
+      ENGINE_URL: ${ENGINE_URL:-}
+      ENGINE_ADMIN_USER: ${ENGINE_ADMIN_USER:-}
+      ENGINE_ADMIN_PASSWORD: ${ENGINE_ADMIN_PASSWORD:-}
+      ENGINE_CONFIDENCE_THRESHOLD: ${ENGINE_CONFIDENCE_THRESHOLD:-0}
       MOTIV_COOLDOWN_URL: ${MOTIV_COOLDOWN_URL:-}
       # Ваша модель (организаторы модель не выдают) — задаётся в .env
       LLM_BASE_URL: ${LLM_BASE_URL:-}
