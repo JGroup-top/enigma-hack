@@ -90,17 +90,49 @@ def load(messages_path, labels_path):
     return build(messages, labels)
 
 
+def attach_topics(rows, topics_path):
+    """Use a reviewed topic mapping; never infer a topic from classifier output."""
+    by_id = {row["id"]: row for row in rows}
+    seen = set()
+    with topics_path.open(newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        required = {"id", "topic", "intent_id", "kind", "reviewed"}
+        if not required.issubset(reader.fieldnames or []):
+            raise ValueError(f"В выгрузке тем нужны колонки: {', '.join(sorted(required))}")
+        for entry in reader:
+            card_id = entry["id"]
+            if card_id not in by_id or card_id in seen:
+                raise ValueError(f"Неизвестный или повторный ID темы: {card_id}")
+            seen.add(card_id)
+            row = by_id[card_id]
+            if (entry["reviewed"].strip().lower() != "yes"
+                    or entry["kind"] not in {"typical", "boundary", "noise"}
+                    or not entry["topic"].strip()
+                    or entry["intent_id"] != str(row["intent_id"])):
+                raise ValueError(f"Тема не проверена или расходится с эталоном: {card_id}")
+            row["topic"] = entry["topic"].strip()
+            row["kind"] = entry["kind"]
+            row["reviewed"] = True
+    if seen != set(by_id):
+        raise ValueError("Для каждого сообщения нужна подтверждённая тема")
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--messages", type=Path, required=True)
     parser.add_argument("--labels", type=Path, required=True)
+    parser.add_argument("--topics", type=Path, help="CSV со сверенными командой темами кластеризатора")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     rows = load(args.messages, args.labels)
+    if args.topics:
+        rows = attach_topics(rows, args.topics)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
     print(json.dumps({"messages_sha256": hashlib.sha256(args.messages.read_bytes()).hexdigest(),
                       "labels_sha256": hashlib.sha256(args.labels.read_bytes()).hexdigest(),
+                      "topics_sha256": hashlib.sha256(args.topics.read_bytes()).hexdigest() if args.topics else None,
                       "counts": dict(Counter(row["split"] for row in rows))}, ensure_ascii=False))
 
 
