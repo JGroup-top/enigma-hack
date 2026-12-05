@@ -14,6 +14,16 @@ from distributed import VECTOR, blank, state, train_shard, load_state
 class DotClassifier:
     """Frozen v8 intent ensemble plus the existing SGD decision model and policy."""
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop('policy', None)  # engine.py may run as __main__, which cannot be unpickled later
+        return state
+
+    def __setstate__(self, state):
+        from engine import policy_decision
+        self.__dict__.update(state)
+        self.policy = policy_decision
+
     def __init__(self, real, seeds, old_count, policy, intents):
         self.policy = policy
         self.intents = intents
