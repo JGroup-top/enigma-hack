@@ -6,11 +6,12 @@ import re
 import httpx
 
 from billing_rules import mapping, records, text
-from context_routes import normalize
+from context_routes import last_pair
 
 
 ROAMING = re.compile(r"\bроуминг\w*\b", re.IGNORECASE)
-COUNTRY_FOLLOWUP = re.compile(r"(?:а\s+)?(?:в|во)\s+[а-яё][а-яё -]{1,30}[?.!]*", re.IGNORECASE)
+OFFICIAL_ROAMING = "https://motivtelecom.ru/sverdlovsk_oblast/roaming-i-mezhdugorodnyaya-svyaz/roaming"
+COUNTRY_FOLLOWUP = re.compile(r"(?:а[ ,]+)?(?:в[о]?\s+)?(?P<country>[а-яёa-z][а-яёa-z -]{1,30})[?.!]*", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -18,18 +19,30 @@ class Destination:
     name: str
     location: str
     mentions: re.Pattern[str]
+    aliases: tuple[str, ...] = ()
+    official_url: str = OFFICIAL_ROAMING
+
+    def user_mentions(self, value: str, *, only: bool = False) -> bool:
+        matcher = self.mentions.fullmatch if only else self.mentions.search
+        return bool(matcher(value) or any(
+            re.fullmatch(re.escape(alias), value, re.IGNORECASE) if only
+            else re.search(rf"\b{re.escape(alias)}\b", value, re.IGNORECASE)
+            for alias in self.aliases
+        ))
 
 
 DESTINATIONS = (
     Destination("Турция", "в Турции", re.compile(r"\bтурци(?:я|и|ю|ей|е)\b", re.IGNORECASE)),
-    Destination("Казахстан", "в Казахстане", re.compile(r"\bказахстан(?:а|е|у|ом)?\b", re.IGNORECASE)),
+    Destination("Казахстан", "в Казахстане", re.compile(r"\bказахстан(?:а|е|у|ом)?\b", re.IGNORECASE), ("кз", "kz")),
     Destination("Армения", "в Армении", re.compile(r"\bармени(?:я|и|ю|ей|е)\b", re.IGNORECASE)),
+    Destination("Египет", "в Египте", re.compile(r"\bегип(?:ет|та|те|ту|том)\b", re.IGNORECASE),
+                official_url="https://rg.motivtelecom.ru/egypt"),
     Destination("Грузия", "в Грузии", re.compile(r"\bгрузи(?:я|и|ю|ей|е)\b", re.IGNORECASE)),
 )
 
 
 def destination_from_message(message: str) -> Destination | None:
-    matches = [destination for destination in DESTINATIONS if destination.mentions.search(message)]
+    matches = [destination for destination in DESTINATIONS if destination.user_mentions(message)]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -38,24 +51,42 @@ def is_roaming_question(message: str, history: list[dict], local_intent: str) ->
         return False
     if ROAMING.search(message):
         return True
-    if not COUNTRY_FOLLOWUP.fullmatch(message.strip()) or destination_from_message(message) is None:
+    match = COUNTRY_FOLLOWUP.fullmatch(message.strip())
+    if not match or not any(d.user_mentions(match["country"].strip(), only=True) for d in DESTINATIONS):
         return False
-    for turn in reversed(history):
-        if turn.get("role") == "user":
-            content = turn.get("content")
-            return isinstance(content, str) and bool(ROAMING.search(normalize(content[:1000])))
-    return False
+    previous, reply = last_pair(history)
+    # The assistant must have just answered a roaming question. A bare country
+    # after a billing card or greeting must not resurrect an older topic.
+    return reply.casefold().startswith("вы спрашиваете о роуминге") and (
+        bool(ROAMING.search(previous)) or destination_from_message(previous) is not None
+    )
 
 
 def country_excerpt(payload: dict, destination: Destination) -> str | None:
     for result in records(mapping(payload).get("results")):
-        if not ROAMING.search(f"{text(result.get('title'))} {text(result.get('section'))}"):
+        title = text(result.get("title"))
+        section = text(result.get("section"))
+        raw = str(result.get("text") or "")
+        if not ROAMING.search(f"{title} {section}") and not ROAMING.search(raw):
             continue
-        sentences = re.split(r"(?<=[.!?])\s+|\n+", str(result.get("text") or ""))
-        for sentence in sentences:
-            excerpt = text(sentence)
-            if 0 < len(excerpt) <= 400 and destination.mentions.search(excerpt):
-                return excerpt
+        # A country can be named in the section heading rather than in every
+        # row. Do not copy generic advice (or another country's rates) as its
+        # conditions. A bare country heading plus a matching article suffices.
+        country_section = bool(destination.mentions.fullmatch(section))
+        # Keep a complete country bullet (including immediately following
+        # advice) together; split longer generic sections into sentences.
+        chunks = []
+        for line in raw.splitlines():
+            if re.match(r"^\s*[-–—•]\s*", line) and 0 < len(line.strip()) <= 400 and destination.mentions.search(line):
+                chunks.append(line)
+            else:
+                chunks.extend(re.split(r"(?<=[.!?])\s+", line))
+        for sentence in chunks:
+            excerpt = text(sentence).lstrip("-–—• ")
+            if not 0 < len(excerpt) <= 400:
+                continue
+            if destination.mentions.search(excerpt) or country_section:
+                return f"{section}: {excerpt}" if country_section and not destination.mentions.search(excerpt) else excerpt
     return None
 
 
@@ -65,11 +96,15 @@ async def roaming_answer(question: str, token: str, stand: Callable[..., Awaitab
         return "Вы спрашиваете о роуминге. Для какой страны нужны условия связи?"
 
     subject = f"Вы спрашиваете о роуминге {destination.location}."
+    fallback = f"Посмотрите актуальные условия на [официальной странице роуминга Мотива]({destination.official_url})."
     try:
-        data = await stand("GET", "/kb/search", token, params={"q": f"роуминг {destination.name}", "limit": 5})
+        # BM25 may prioritize generic articles for the combined query.
+        # Searching by the country alone can recover a country-specific chunk.
+        for query in (f"роуминг {destination.name}", destination.name):
+            data = await stand("GET", "/kb/search", token, params={"q": query, "limit": 5})
+            excerpt = country_excerpt(data, destination)
+            if excerpt:
+                return f"{subject} В базе знаний Мотива указано: {excerpt}\n\n{fallback}"
     except (httpx.HTTPError, ValueError, TypeError):
-        return f"{subject} Сейчас не удалось проверить условия в базе знаний."
-    excerpt = country_excerpt(data, destination)
-    if excerpt:
-        return f"{subject} В базе знаний Мотива указано: {excerpt}"
-    return f"{subject} В найденных статьях Мотива нет подтверждённых условий для этой страны."
+        return f"{subject} Сейчас не удалось проверить условия в базе знаний. {fallback}"
+    return f"{subject} В базе знаний стенда нет подтверждённых условий для этой страны. {fallback}"

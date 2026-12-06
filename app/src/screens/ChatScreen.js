@@ -5,11 +5,12 @@ import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
 import Hourglass from '../components/Hourglass';
 import ServiceSheet from '../components/ServiceSheet';
 import TopUpSheet from '../components/TopUpSheet';
+import { appendChatMessage, clearChatHistory, readChatHistory } from '../chatHistory';
 
 const SUGGESTED = ['Не работает интернет', 'Почему списались деньги?', 'Сколько у меня осталось ГБ?'];
 const now = () => new Date().toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
 let seq = 0;
-const nid = () => `${Date.now()}-${seq++}`;
+const nid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}-${seq++}`;
 
 // **жирный** и [текст](https://…) без HTML-инъекций
 function renderInline(text, keyBase) {
@@ -32,8 +33,11 @@ const formatText = (t) => String(t || '').split('\n').map((line, i) => <p key={i
 const asHistoryText = (m) => m.text
   || (m.card ? [m.card.title, ...(m.card.rows || []).map((r) => `${r.label}: ${r.value}`)].filter(Boolean).join('\n') : '');
 
-export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChanged }) {
-  const [messages, setMessages] = useState([]);
+export default function ChatScreen({ storageKey, seed, onConsumeSeed, onBack, onProfileChanged }) {
+  const [initialHistory] = useState(() => readChatHistory(storageKey));
+  const [messages, setMessages] = useState(initialHistory.messages);
+  const generation = useRef(initialHistory.generation);
+  const mounted = useRef(true);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [waiting, setWaiting] = useState(false);    // ждём первое событие от агента
@@ -46,20 +50,49 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
   const endRef = useRef(null);
   const seeded = useRef(false);
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, waiting]);
+  useEffect(() => { endRef.current?.scrollIntoView?.({ behavior: 'smooth' }); }, [messages, waiting]);
+  useEffect(() => {
+    mounted.current = true;
+    const sync = (event) => {
+      if (!storageKey || (event.key !== storageKey && event.key !== null)) return;
+      const saved = readChatHistory(storageKey);
+      if (saved.generation !== generation.current || event.newValue === null) {
+        generation.current = saved.generation;
+        setMessages(saved.messages);
+        setPersona('assistant');
+        setTopUp(null);
+        setSheet(null);
+        return;
+      }
+      setMessages((current) => {
+        const byId = new Map(current.map((m) => [m.id, m]));
+        const additions = saved.messages.filter((m) => !byId.has(m.id));
+        return additions.length ? [...current, ...additions] : current;
+      });
+    };
+    window.addEventListener('storage', sync);
+    return () => { mounted.current = false; window.removeEventListener('storage', sync); };
+  }, [storageKey]);
 
-  const push = (m) => setMessages((prev) => [...prev, { id: nid(), time: now(), ...m }]);
+  const push = (m, expected = generation.current) => {
+    if (!mounted.current || expected !== generation.current) return;
+    const message = { id: nid(), time: now(), ...m };
+    appendChatMessage(storageKey, expected, message);
+    setMessages((prev) => [...prev, message]);
+  };
   const patch = (id, fn) => setMessages((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
 
-  const doHandoff = async (ev) => {
+  const doHandoff = async (ev, expected = generation.current) => {
+    if (!mounted.current || expected !== generation.current) return;
     const question = ev.question || [...messagesRef.current].reverse().find((m) => m.role === 'user')?.text || '';
     try {
       const r = await handoff({ summary: ev.summary || '', question, checked: ev.checked || null, intent: ev.intent || null });
       if (!r?.ticket_id) throw new Error('Стенд не вернул номер обращения.');
+      if (!mounted.current || expected !== generation.current) return;
       setPersona('operator');
-      push({ role: 'assistant', system: true, text: `${r.message} Номер обращения: **${r.ticket_id}**.` });
+      push({ role: 'assistant', system: true, text: `${r.message} Номер обращения: **${r.ticket_id}**.` }, expected);
     } catch (e) {
-      push({ role: 'assistant', error: true, text: `Не удалось передать оператору: ${e.message}` });
+      push({ role: 'assistant', error: true, text: `Не удалось передать оператору: ${e.message}` }, expected);
     }
   };
 
@@ -78,12 +111,14 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
       return;
     }
 
+    const expected = generation.current;
     setBusy(true);
     setWaiting(true);
     let stepsId = null;
     const closeSteps = () => { if (stepsId) patch(stepsId, (m) => ({ ...m, done: true })); };
     try {
       for await (const ev of runAgent({ message: text, history, token: getToken() })) {
+        if (!mounted.current || expected !== generation.current) break;
         setWaiting(false);
         if (!ev || !ev.type) continue;
         if (ev.type === 'status') {
@@ -101,20 +136,22 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
           push({ role: 'assistant', card: { title: ev.title, rows: ev.rows || [] }, buttons: ev.buttons });
         } else if (ev.type === 'handoff') {
           closeSteps();
-          await doHandoff(ev);
+          await doHandoff(ev, expected);
         } else if (ev.type === 'error') {
           closeSteps();
           push({ role: 'assistant', error: true, text: ev.text });
         }
       }
     } catch (e) {
-      push({ role: 'assistant', error: true, text: `Агент недоступен: ${e.message}` });
+      push({ role: 'assistant', error: true, text: `Агент недоступен: ${e.message}` }, expected);
     } finally {
-      closeSteps();
-      setWaiting(false);
-      setBusy(false);
+      if (mounted.current) {
+        closeSteps();
+        setWaiting(false);
+        setBusy(false);
+      }
     }
-  }, [input, busy, persona]);
+  }, [input, busy, persona, storageKey]);
 
   useEffect(() => {
     if (seed && !seeded.current) {
@@ -144,7 +181,12 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     setTimeout(() => setCopiedId(null), 1500);
   };
 
-  const clear = () => { setMessages([]); setPersona('assistant'); setInput(''); };
+  const clear = () => {
+    generation.current = nid();
+    clearChatHistory(storageKey, generation.current);
+    setMessages([]); setPersona('assistant'); setInput(''); setWaiting(false);
+    setTopUp(null); setSheet(null);
+  };
 
   return (
     <>

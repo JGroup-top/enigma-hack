@@ -64,6 +64,49 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         stand.assert_awaited_once_with("GET", "/kb/search", "Bearer test",
                                        params={"q": "роуминг Турция", "limit": 5})
 
+    async def test_roaming_bare_destination_and_alias_without_hijacking_topic(self):
+        generic = {"results": [{"title": "Международный роуминг", "text": "Роуминг в Грузии доступен."}]}
+        with patch.object(agent, "stand", AsyncMock(return_value=generic)) as stand:
+            first = await self.ask("Расскажи о роуминге")
+            egypt = await self.ask("Египет", as_history("Расскажи о роуминге", first["text"]))
+            self.assertIn("в Египте", egypt["text"])
+            self.assertIn("https://rg.motivtelecom.ru/egypt", egypt["text"])
+            self.assertNotIn("Грузии", egypt["text"])
+            kaz = await self.ask("КЗ", as_history("Египет", egypt["text"]))
+            self.assertIn("в Казахстане", kaz["text"])
+            self.assertIn("motivtelecom.ru/sverdlovsk_oblast/", kaz["text"])
+            self.assertEqual(stand.await_count, 4)
+            standalone = await self.ask("Египет", as_history("Привет", "Здравствуйте. Чем помочь?"))
+            self.assertNotIn("в Египте", standalone["text"])
+            self.assertEqual(stand.await_count, 4)
+
+    async def test_roaming_country_only_query_and_scoped_evidence(self):
+        generic = {"results": [{"title": "Роуминг", "text": "Роуминг в Турции доступен."}]}
+        specific = {"results": [{"title": "Международный роуминг", "section": "Армения",
+                                 "text": "Условия для выбранной страны."}]}
+        with patch.object(agent, "stand", AsyncMock(side_effect=[generic, specific])) as stand:
+            answer = await self.ask("Роуминг в Армении")
+        self.assertIn("В базе знаний", answer["text"])
+        self.assertIn("Армения: Условия для выбранной страны.", answer["text"])
+        self.assertNotIn("Турции", answer["text"])
+        self.assertEqual([x.kwargs["params"]["q"] for x in stand.await_args_list],
+                         ["роуминг Армения", "Армения"])
+
+    async def test_roaming_armenia_notice_is_not_a_tariff(self):
+        article = {"results": [{"article_id": 944, "title": "Международный роуминг",
+                                "section": "ENIGMA HACK — публичные статьи",
+                                "text": "- Грузия — другой оператор.\n"
+                                        "- Армения — в сети VEON могут не приходить SMS. "
+                                        "Зарегистрируйтесь в другой доступной сети.\n"
+                                        "- Турция — другая сеть."}]}
+        with patch.object(agent, "stand", AsyncMock(return_value=article)):
+            answer = await self.ask("А Армения?", as_history("Какой роуминг?", "Вы спрашиваете о роуминге. Для какой страны нужны условия связи?"))
+        self.assertIn("VEON могут не приходить SMS", answer["text"])
+        self.assertIn("Зарегистрируйтесь в другой доступной сети", answer["text"])
+        self.assertIn("официальной странице роуминга Мотива", answer["text"])
+        self.assertNotIn("другой оператор", answer["text"])
+        self.assertNotIn("другая сеть", answer["text"])
+
     async def test_payment_status_only_checks_ledger_and_keeps_number_guard(self):
         p = profile()
         p["billing"]["payment"] = [{"sum": "13.50", "date": "06.12.2026"}]
