@@ -3,6 +3,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 import re
 
 import httpx
@@ -176,20 +177,53 @@ def country_excerpt(payload: dict, destination: Destination) -> str | None:
     return None
 
 
+# Public MOTIV calculator, Sverdlovsk region, checked in the UI for each
+# explicitly named partner. These are not personalized, live billing quotes.
+PRICE_CHECKED = date(2026, 12, 6)
+PUBLIC_PRICES = {
+    # country: (network, incoming/min, to Russia/min, SMS, data/MB)
+    "Казахстан": ("KaR-TeL LLP", "26", "40", "9,50", "2,50"),
+    "Турция": ("TT Mobil (Türk Telekom)", "26", "30", "6", "1,80"),
+    "Армения": ("VEON", "26", "50", "9,50", "2,50"),
+    "Египет": ("Orange Egypt", "26", "50", "6", "2,50"),
+}
+
+
+def published_price(country: str, today: date | None = None) -> str | None:
+    today = today or datetime.now(timezone.utc).date()
+    if not 0 <= (today - PRICE_CHECKED).days <= 7 or country not in PUBLIC_PRICES:
+        return None
+    network, incoming, to_russia, sms, internet = PUBLIC_PRICES[country]
+    return (f"По [калькулятору Мотива]({OFFICIAL_ROAMING}) для Свердловской области, "
+            f"проверено {PRICE_CHECKED:%d.%m.%Y}. Сеть **{network}**:\n"
+            f"Звонок в Россию — **{to_russia} ₽/мин**, входящий — {incoming} ₽/мин.\n"
+            f"SMS — {sms} ₽, мобильный интернет — {internet} ₽/МБ. "
+            "В другой сети или с подключённой опцией цена может отличаться.")
+
+
 async def roaming_answer(destination: Destination | None, token: str, stand: Callable[..., Awaitable[dict]]) -> str:
     if destination is None:
         return COUNTRY_PROMPT
 
     subject = ROAMING_REPLY + ("" if destination.location.startswith(":") else " ") + destination.location + "."
     fallback = f"Посмотрите актуальные условия на [официальной странице роуминга Мотива]({destination.official_url})."
+    price = published_price(destination.name)
+    excerpt = None
+    unavailable = False
     try:
-        # BM25 may prioritize generic articles for the combined query.
-        # Searching by the country alone can recover a country-specific chunk.
+        # Searching by the country alone can recover a country-specific KB notice.
         for query in (f"роуминг {destination.name}", destination.name):
             data = await stand("GET", "/kb/search", token, params={"q": query, "limit": 5})
             excerpt = country_excerpt(data, destination)
             if excerpt:
-                return f"{subject} В базе знаний Мотива указано: {excerpt}\n\n{fallback}"
+                break
     except (httpx.HTTPError, ValueError, TypeError):
+        unavailable = True
+    if price:
+        return f"{subject}\n\n{price}" + (f"\n\nВ базе знаний Мотива указано: {excerpt}" if excerpt else "") + \
+            f"\n\n{fallback}"
+    if excerpt:
+        return f"{subject} В базе знаний Мотива указано: {excerpt}\n\n{fallback}"
+    if unavailable:
         return f"{subject} Сейчас не удалось проверить условия в базе знаний. {fallback}"
     return f"{subject} В базе знаний стенда нет подтверждённых условий для этой страны. {fallback}"

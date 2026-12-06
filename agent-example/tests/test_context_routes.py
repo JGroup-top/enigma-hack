@@ -115,6 +115,26 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         model.assert_awaited_once()
         stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
 
+    async def test_roaming_published_rates_are_dated_and_used_without_stand_matches(self):
+        from datetime import date
+        from ai_support.roaming import published_price
+
+        with patch("ai_support.roaming.published_price",
+                   side_effect=lambda country: published_price(country, date(2026, 12, 6))), \
+                patch.object(agent, "stand", AsyncMock(return_value={"results": []})):
+            for country, network, rate in (
+                ("Казахстан", "KaR-TeL LLP", "40"),
+                ("Турция", "TT Mobil", "30"),
+                ("Армения", "VEON", "50"),
+                ("Египет", "Orange Egypt", "50"),
+            ):
+                answer = await self.ask("Роуминг: " + country)
+                self.assertIn(network, answer["text"])
+                self.assertIn(f"{rate} ₽/мин", answer["text"])
+                self.assertIn("проверено 06.12.2026", answer["text"])
+        self.assertIsNone(published_price("Казахстан", date(2026, 12, 14)))
+        self.assertIsNone(published_price("Норвегия", date(2026, 12, 6)))
+
     async def test_roaming_country_only_query_and_scoped_evidence(self):
         generic = {"results": [{"title": "Роуминг", "text": "Роуминг в Турции доступен."}]}
         specific = {"results": [{"title": "Международный роуминг", "section": "Армения",
