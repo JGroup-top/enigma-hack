@@ -49,10 +49,48 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(self.client.aclose)
 
-    async def post(self, text="Баланс?", authorization="Bearer subscriber-1"):
+    async def post(self, text="Баланс?", authorization="Bearer subscriber-1", history=None):
         return await self.client.post(
-            "/chat", headers={"Authorization": authorization}, json={"message": text, "history": []}
+            "/chat", headers={"Authorization": authorization}, json={"message": text, "history": history or []}
         )
+
+    async def test_operator_after_second_request_only(self):
+        for question in ("Переведи на оператора", "Соедините меня с оператором, пожалуйста!",
+                         "Специалист", "Хочу живого оператора"):
+            with self.subTest(question=question), patch.object(agent, "stand", new_callable=AsyncMock) as stand:
+                first = events(await self.post(question))
+                self.assertEqual([ev["type"] for ev in first], ["status", "message"])
+                self.assertIn("Чем могу помочь?", first[-1]["text"])
+                button = first[-1]["buttons"][0]
+                self.assertEqual(button["kind"], "reply")
+                history = [{"role": "user", "content": question},
+                           {"role": "assistant", "content": first[-1]["text"]}]
+                for repeat in (question, "Нет, всё равно оператора", button["text"]):
+                    result = events(await self.post(repeat, history=history))
+                    self.assertEqual([ev["type"] for ev in result], ["status", "handoff"])
+                    self.assertEqual(result[-1]["intent"], "operator_request")
+                stand.assert_not_awaited()
+
+    async def test_operator_clarification_does_not_interrupt_subsequent_billing(self):
+        history = [{"role": "user", "content": "Оператора"},
+                   {"role": "assistant", "content": agent.OPERATOR_PROMPT}]
+        with patch.object(agent, "stand", new_callable=AsyncMock, return_value=profile()) as stand:
+            answer = events(await self.post("Какой у меня баланс?", history=history))
+            self.assertEqual(answer[-1]["type"], "card")
+            stand.assert_awaited_once()
+        history.extend([{"role": "user", "content": "Какой у меня баланс?"},
+                        {"role": "assistant", "content": "Ваш баланс"}])
+        result = events(await self.post("Оператора", history=history))
+        self.assertEqual(result[-1]["type"], "message")
+
+    async def test_other_operator_mentions_do_not_confirm_handoff(self):
+        self.assertFalse(agent.operator_request("Не переводите на оператора"))
+        self.assertFalse(agent.operator_request("Какой у меня оператор?"))
+        self.assertFalse(agent.operator_request("Оператор не помог"))
+        result = events(await self.post("Оператора",
+            history=[{"role": "user", "content": "Оператора"},
+                     {"role": "assistant", "content": "Другой ответ"}]))
+        self.assertEqual(result[-1]["type"], "message")
 
     async def test_chat_recovers_after_profile_503_and_calculates_exact_topup(self):
         requests = []

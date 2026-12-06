@@ -20,7 +20,7 @@ from ai_support.route_fallback import model_route
 from ai_support.social import REPLIES as SOCIAL_REPLIES, classify_social
 from ai_support.support_scope import detect_support_scope, off_topic_reply
 from ai_support.topup import requested_topup, topup_reply
-from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, is_tariff_change, normalize, unlimited_request
+from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, is_tariff_change, last_pair, normalize, unlimited_request
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
@@ -120,12 +120,37 @@ async def select_route(msg: ChatIn, local_route, call_model=None):
     return await model_route(msg.message, call_model) if call_model else ("unsupported", ())
 
 
+OPERATOR_PROMPT = "Чем могу помочь? Опишите вопрос, и я попробую помочь. Если нужен оператор, попросите ещё раз."
+OPERATOR_REQUEST = re.compile(
+    r"(?:(?:да|нет|тогда|все равно|все-таки|пожалуйста)[,.! ]+)*"
+    r"(?:(?:(?:перевед(?:и|ите)|соедин(?:и|ите)|переключ(?:и|ите)|позов(?:и|ите)|"
+    r"вызов(?:и|ите)|приглас(?:и|ите)|можно|хочу|нужен|нужна) +)"
+    r"(?:меня +)?(?:(?:на|с|к) +)?(?:жив(?:ого|ой|ому) +|живым +)?"
+    r")?(?:оператор(?:а|ом|у)?|специалист(?:а|ом|у)?)"
+    r"(?:[, ]+пожалуйста)?[.!? ]*"
+)
+
+
+def operator_request(text: str) -> bool:
+    return bool(OPERATOR_REQUEST.fullmatch(" ".join(text.casefold().replace("ё", "е").split())))
+
+
 async def handle(msg: ChatIn, token: str):
     normalized = normalize(msg.message)
     local_route = route(normalized)
     yield {"type": "status", "label": "Проверяю запрос…"}
     if local_route[0] == "number":
         yield respond(None, "number", msg.message)
+        return
+    if operator_request(msg.message):
+        previous_user, previous_reply = last_pair(msg.history)
+        if previous_reply == OPERATOR_PROMPT and operator_request(previous_user):
+            yield {"type": "handoff", "intent": "operator_request", "question": msg.message, "checked": [],
+                   "summary": "Абонент повторно попросил оператора. Агент не менял услуги."}
+        else:
+            yield {"type": "message", "text": OPERATOR_PROMPT, "buttons": [
+                {"kind": "reply", "label": "Позвать оператора", "text": "Позовите оператора"},
+            ]}
         return
     configured = gigachat is not None or bool(LLM_BASE_URL and LLM_MODEL)
     if msg.message.strip().casefold() == "/demo-internet" and INTERNET_DEMO_MODE in {"fixture", "model"}:
