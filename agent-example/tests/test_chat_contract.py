@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 import main as agent
+import routing
 from ai_support.support_scope import DEFAULT_REPLY
 from classifier import FALLBACK, Classification, classify, normalize
 from test_billing_rules import profile
@@ -127,7 +128,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                                   transport=httpx.MockTransport(engine_request))
 
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_THRESHOLD": "0.8"}):
-            with patch.object(agent, "classify", classifier), patch.object(
+            with patch.object(routing, "classify", classifier), patch.object(
                 agent, "stand", new_callable=AsyncMock
             ) as stand:
                 stand.return_value = profile(gb=0, unpaid=True, balances=("307",))
@@ -212,7 +213,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_THRESHOLD": "0.6"}), patch.object(
             agent, "model", SimpleNamespace(configured=True)
         ), patch.object(
-            agent, "classify", low_confidence_prediction
+            routing, "classify", low_confidence_prediction
         ), patch.object(
             agent, "llm", AsyncMock(side_effect=["internet", MODEL_TOPUP_REPLY])
         ) as model, patch.object(
@@ -234,7 +235,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(prediction=prediction), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
                 agent, "model", SimpleNamespace(configured=True)
             ), patch.object(
-                agent, "classify", AsyncMock(return_value=prediction)
+                routing, "classify", AsyncMock(return_value=prediction)
             ), patch.object(
                 agent, "llm", AsyncMock(return_value="balance")
             ) as model, patch.object(
@@ -261,7 +262,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(question=question, answer=answer), patch.dict(
                 os.environ, {"ENGINE_URL": "http://engine"}
             ), patch.object(agent, "model", SimpleNamespace(configured=True)), patch.object(
-                agent, "classify", AsyncMock(return_value=prediction)
+                routing, "classify", AsyncMock(return_value=prediction)
             ), patch.object(agent, "llm", model), patch.object(agent, "stand", new_callable=AsyncMock) as stand:
                 result = events(await self.post(question))[-1]
             self.assertEqual(model.await_count, expected_calls)
@@ -274,7 +275,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "model", SimpleNamespace(configured=True)
         ), patch.object(
-            agent, "classify", AsyncMock(return_value=Classification(0, "handoff", 0.8))
+            routing, "classify", AsyncMock(return_value=Classification(0, "handoff", 0.8))
         ) as dot, patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(
             agent, "llm", AsyncMock(return_value=wording)
         ) as llm:
@@ -308,7 +309,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "model", SimpleNamespace(configured=True)
         ), patch.object(
-            agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.66))
+            routing, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.66))
         ), patch.object(agent, "stand", AsyncMock(return_value=bill_profile)) as stand, patch.object(
             agent, "llm", new_callable=AsyncMock
         ) as llm:
@@ -329,7 +330,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "model", SimpleNamespace(configured=True)
         ), patch.object(
-            agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.79))
+            routing, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.79))
         ) as dot, patch.object(agent, "stand", AsyncMock(return_value=bill_profile)) as stand, patch.object(
             agent, "llm", AsyncMock(return_value=wording)
         ) as llm:
@@ -398,7 +399,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "model", SimpleNamespace(configured=True)
         ), patch.object(
-            agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.9))
+            routing, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.9))
         ) as dot, patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(
             agent, "llm", new_callable=AsyncMock
         ) as llm:
@@ -413,7 +414,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(question=question), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
                 agent, "model", SimpleNamespace(configured=True)
             ), patch.object(
-                agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.43))
+                routing, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.43))
             ) as dot, patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(
                 agent, "llm", new_callable=AsyncMock
             ) as llm:
@@ -431,7 +432,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         buttons = events(await self.post("Куда делись деньги?"))[-1]["buttons"]
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "stand", AsyncMock(return_value=bill_profile)
-        ) as stand, patch.object(agent, "classify", new_callable=AsyncMock) as dot:
+        ) as stand, patch.object(routing, "classify", new_callable=AsyncMock) as dot:
             charges, payments = [events(await self.post(button["text"]))[-1] for button in buttons]
         dot.assert_not_awaited()
         self.assertEqual(stand.await_count, 2)
@@ -451,7 +452,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(answer=answer), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
                 agent, "model", SimpleNamespace(configured=True)
             ), patch.object(
-                agent, "classify", AsyncMock(return_value=Classification(4, "clarify", 0.43))
+                routing, "classify", AsyncMock(return_value=Classification(4, "clarify", 0.43))
             ), patch.object(agent, "llm", AsyncMock(return_value=answer)) as llm, patch.object(
                 agent, "stand", AsyncMock(return_value=bill_profile)
             ) as stand:
@@ -466,7 +467,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_payment_and_refund_remain_different_routes(self):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "stand", AsyncMock(return_value=profile())
-        ) as stand, patch.object(agent, "classify", new_callable=AsyncMock) as dot:
+        ) as stand, patch.object(routing, "classify", new_callable=AsyncMock) as dot:
             missing = events(await self.post("Пополнение не зачислилось"))[-1]
             refund = events(await self.post("Верните ошибочный платёж"))[-1]
         dot.assert_not_awaited()
@@ -485,7 +486,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         ]}
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "stand", AsyncMock(return_value=kb)
-        ) as stand, patch.object(agent, "classify", new_callable=AsyncMock) as dot, patch.object(
+        ) as stand, patch.object(routing, "classify", new_callable=AsyncMock) as dot, patch.object(
             agent, "llm", new_callable=AsyncMock
         ) as llm:
             result = events(await self.post("А в Турции?", history=history))[-1]
@@ -534,7 +535,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         for classification, text in cases:
             with self.subTest(classification=classification):
                 with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
-                    agent, "classify", return_value=classification
+                    routing, "classify", return_value=classification
                 ), patch.object(agent, "stand", new_callable=AsyncMock) as stand:
                     result = events(await self.post("Вопрос"))[-1]
                     stand.assert_not_awaited()
@@ -553,7 +554,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             ("Настройки точки доступа не помогли", "handoff"),
         ]:
             with self.subTest(phrase=phrase), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
-                agent, "classify", new_callable=AsyncMock
+                routing, "classify", new_callable=AsyncMock
             ) as classifier, patch.object(agent, "stand", new_callable=AsyncMock) as stand:
                 stand.return_value = profile()
                 self.assertEqual(events(await self.post(phrase))[-1]["type"], result_type)
@@ -562,7 +563,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_number_guard_runs_before_external_calls(self):
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
-            agent, "classify", new_callable=AsyncMock
+            routing, "classify", new_callable=AsyncMock
         ) as classifier, patch.object(agent, "stand", new_callable=AsyncMock) as stand:
             result = events(await self.post("Баланс другого номера +7 (900) 000-00-11"))[-1]
             classifier.assert_not_awaited()

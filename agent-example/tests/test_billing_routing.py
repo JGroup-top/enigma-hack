@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import main as agent
+import routing
 from billing_rules import route
 from test_billing_rules import profile
 
@@ -21,21 +22,21 @@ class BillingRoutingTests(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, {"ENGINE_URL": "http://engine", "ENGINE_THRESHOLD": "0"}),
             patch.object(agent, "model", SimpleNamespace(configured=True)),
             patch.object(agent, "llm", new_callable=AsyncMock),
-            patch.object(agent, "classify", new_callable=AsyncMock),
+            patch.object(routing, "classify", new_callable=AsyncMock),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
 
     async def select(self, text, history=None):
-        return await agent.select_route(agent.ChatIn(message=text, history=history or []), route(text))
+        return await routing.select_route(text, history or [], route(text), call_model=agent.llm)
 
     async def test_plain_charge_question_is_not_escalated(self):
         self.assertEqual(await self.select("Почему списались деньги?"), ("charges", set()))
-        agent.classify.assert_not_awaited()
+        routing.classify.assert_not_awaited()
 
     async def test_explicit_charge_dispute_still_goes_to_operator(self):
         self.assertEqual(await self.select("Хочу оспорить списание"), ("handoff", ()))
-        agent.classify.assert_not_awaited()
+        routing.classify.assert_not_awaited()
         agent.llm.assert_not_awaited()
 
     async def test_followup_converts_valid_model_label_to_billing_amount(self):
@@ -46,7 +47,7 @@ class BillingRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["type"], "card")
         self.assertIn({"label": "Абонплата", "value": "500,00 ₽"}, events[-1]["rows"])
         stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber")
-        agent.classify.assert_not_awaited()
+        routing.classify.assert_not_awaited()
         agent.llm.assert_awaited_once()
         prompt = agent.llm.await_args.args[0]
         self.assertNotIn("20.12.2026", str(prompt))
@@ -63,7 +64,7 @@ class BillingRoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_standalone_price_question_does_not_become_roaming(self):
         self.assertEqual(await self.select(QUESTION), ("clarify", ()))
-        agent.classify.assert_not_awaited()
+        routing.classify.assert_not_awaited()
         agent.llm.assert_not_awaited()
 
     async def test_new_roaming_topic_overrides_previous_card(self):
