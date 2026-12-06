@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { getProfile, createPaymentLink, getPaymentStatus, withToken } from '../stand';
 
+const MAX_TOPUP = 15000;
 const PRESETS = [100, 300, 500, 1000];
 const money = (x) => Number(x).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
@@ -17,9 +18,15 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
   useEffect(() => { getProfile().then((p) => setLimit(p.payment_limit)).catch(() => {}); }, []);
 
   const value = Number(String(amount).replace(',', '.'));
-  const valid = Number.isFinite(value) && value >= 1 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6;
+  const available = limit?.left_rub == null ? MAX_TOPUP : Math.min(MAX_TOPUP, Number(limit.left_rub));
+  const valid = /^\d+(?:[.,]\d{1,2})?$/.test(amount) && Number.isFinite(value) && value >= 1 && value <= available;
+  const amountError = amount && !valid
+    ? available < 1 ? 'Лимит пополнения исчерпан.'
+      : `Введите сумму от 1 до ${money(available)} ₽, не больше двух знаков после запятой.`
+    : '';
 
   const create = async () => {
+    if (!valid || busy) return;
     setError('');
     setBusy(true);
     try {
@@ -61,18 +68,18 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
             <div className="sheet-tt">Пополнить баланс</div>
             <div className="presets">
               {PRESETS.map((p) => (
-                <button key={p} type="button" className="btn-ghost" onClick={() => setAmount(String(p))}>{p} ₽</button>
+                <button key={p} type="button" className="btn-ghost" disabled={p > available} onClick={() => setAmount(String(p))}>{p} ₽</button>
               ))}
             </div>
             <input className="code-input" style={{ letterSpacing: 0 }} value={amount} autoFocus inputMode="decimal"
-              placeholder="Сумма, ₽" onChange={(e) => setAmount(e.target.value.replace(/[^\d.,]/g, ''))}
+              placeholder="Сумма, ₽" onChange={(e) => setAmount(e.target.value.replace(/[\s\u00a0\u202f]/g, ''))}
               onKeyDown={(e) => e.key === 'Enter' && valid && !busy && create()} />
             {limit && (
               <div className="sheet-note">
                 Лимит пополнения на аккаунт — {money(limit.limit_rub)} ₽, осталось {money(limit.left_rub)} ₽.
               </div>
             )}
-            {error && <div className="form-err">{error}</div>}
+            {(error || amountError) && <div className="form-err">{error || amountError}</div>}
             <div className="sheet-btns">
               <button className="btn-fill" disabled={!valid || busy} onClick={create}>
                 {busy ? 'Готовим ссылку…' : 'Продолжить'}

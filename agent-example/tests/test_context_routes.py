@@ -162,6 +162,33 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("другой оператор", answer["text"])
         self.assertNotIn("другая сеть", answer["text"])
 
+    async def test_arbitrary_topup_for_positive_balance_and_split_request(self):
+        acct = profile(balances=("550",))
+        with patch.object(agent, "stand", AsyncMock(return_value=acct)) as stand:
+            for phrase, amount in (("Хочу пополнить баланс нп 150 рублей", 150),
+                                   ("Пополнить на 150,35 ₽", 150.35),
+                                   ("Пополнить на 1 рубль", 1),
+                                   ("Пополнить на 15 000 ₽", 15000),
+                                   ("Пополнить на 15к", 15000)):
+                result = await self.ask(phrase)
+                self.assertEqual((result["buttons"][0]["kind"], result["buttons"][0]["amount"]), ("topup", amount))
+            first = await self.ask("Пополнить баланс")
+            self.assertEqual(first["buttons"], [{"kind": "topup", "label": "Ввести сумму"}])
+            result = await self.ask("150", as_history("Пополнить баланс", first["text"]))
+            self.assertEqual(result["buttons"][0]["amount"], 150)
+            self.assertTrue(all(call.args == ("GET", "/profile", "Bearer test") for call in stand.await_args_list))
+
+    async def test_topup_respects_limit_and_rejects_bad_amount_without_writes(self):
+        acct = profile(balances=("550",))
+        acct["payment_limit"]["left_rub"] = 150
+        with patch.object(agent, "stand", AsyncMock(return_value=acct)):
+            for phrase in ("Пополнить баланс на 151", "Пополнить на 15001", "Пополнить на 0,99",
+                           "Пополнить на -150", "Пополнить на 150,001", "Пополнить на 100 или 150"):
+                answer = await self.ask(phrase)
+                self.assertFalse(any(b.get("kind") == "topup" for b in answer.get("buttons", [])), phrase)
+            status = await self.ask("Когда прошло пополнение 150 рублей?")
+            self.assertFalse(any(b.get("kind") == "topup" for b in status.get("buttons", [])))
+
     async def test_payment_status_only_checks_ledger_and_keeps_number_guard(self):
         p = profile()
         p["billing"]["payment"] = [{"sum": "13.50", "date": "06.12.2026"}]

@@ -66,3 +66,16 @@ test('failed status check does not finish or invalidate the link', async () => {
   expect(container.querySelector('a')).not.toBeNull();
   expect(container.textContent).toContain('Стенд недоступен');
 });
+
+
+test('an arbitrary preset is not charged and the current limit blocks link creation', async () => {
+  getProfile.mockResolvedValue({ payment_limit: { limit_rub: 15000, left_rub: 149.99 } });
+  createPaymentLink.mockClear();
+  await act(async () => root.render(<TopUpSheet key="a-2" amount={150} onDone={onDone} onClose={jest.fn()} />));
+  expect(container.querySelector('input').value).toBe('150');
+  expect(container.textContent).toContain('149,99');
+  const submit = [...container.querySelectorAll('button')].find((item) => item.textContent === 'Продолжить');
+  expect(submit.disabled).toBe(true);
+  await click('Продолжить');
+  expect(createPaymentLink).not.toHaveBeenCalled();
+});

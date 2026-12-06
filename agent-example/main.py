@@ -19,6 +19,7 @@ from ai_support.roaming import is_roaming_question, resolve_roaming, roaming_ans
 from ai_support.route_fallback import model_route
 from ai_support.social import REPLIES as SOCIAL_REPLIES, classify_social
 from ai_support.support_scope import detect_support_scope, off_topic_reply
+from ai_support.topup import requested_topup, topup_reply
 from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, is_tariff_change, normalize, unlimited_request
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
@@ -156,6 +157,8 @@ async def handle(msg: ChatIn, token: str):
         yield {"type": "message", "text": "Возможно, вы имели в виду один из этих вариантов?",
                "buttons": [{"kind": "reply", "label": q, "text": q} for q in choices]}
         return
+    elif (topup_request := requested_topup(normalized, msg.history, local_route[0])):
+        intent, fields = "requested_topup", topup_request
     elif (is_roaming_question(normalized, msg.history, local_route[0])
           and (roaming := await resolve_roaming(normalized, msg.history, llm if configured else None))[0]):
         yield {"type": "status", "label": "Ищу условия роуминга в базе знаний…"}
@@ -211,6 +214,9 @@ async def handle(msg: ChatIn, token: str):
     if not isinstance(profile, dict) or not isinstance(profile.get("billing"), dict):
         raise ValueError("Invalid billing profile")
     billing = Billing(profile)
+    if intent == "requested_topup":
+        yield topup_reply(billing, fields)
+        return
     if intent == "payment_status":
         yield billing.payment_status()
         return
