@@ -130,8 +130,9 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model.history, [{"role": "user", "content": "тариф"}])
 
     async def test_social_model_classifies_without_billing_and_returns_fixed_welcome(self):
-        llm = AsyncMock(side_effect=["wellbeing", "wellbeing", "greeting", "wellbeing", "wellbeing"])
-        phrases = ("Йоу че как", "Привет как дела", "Привет", "чд", "Как у тебя денёк проходит?")
+        llm = AsyncMock(side_effect=["wellbeing", "wellbeing", "greeting", "wellbeing", "wellbeing", "social", "greeting", "identity"])
+        phrases = ("Йоу че как", "Привет как дела", "Привет", "чд", "Как у тебя денёк проходит?",
+                   "На месте, дружище?", "Салют 👋", "Ты живой там?")
         with patch.object(agent, "gigachat", object()), \
                 patch.object(agent, "llm", llm), \
                 patch.object(agent, "stand", AsyncMock()) as stand, \
@@ -141,6 +142,7 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply["text"], "Здравствуйте! Я агент Мотива. Чем я могу вам помочь?")
         self.assertNotIn("приватная реплика", str(llm.call_args_list))
         self.assertIn("как у тебя денек проходит?", str(llm.call_args_list))
+        self.assertIn("на месте, дружище?", str(llm.call_args_list))
         self.assertEqual(llm.await_count, len(phrases))
         stand.assert_not_awaited()
         classify.assert_not_awaited()
@@ -160,3 +162,11 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Баланс", [r["label"] for r in answer["rows"]])
         stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
         llm.assert_not_awaited()
+
+    async def test_unresolved_request_to_help_keeps_standard_clarification(self):
+        llm = AsyncMock(return_value="support")
+        with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", llm), \
+                patch.dict(os.environ, {"ENGINE_URL": ""}):
+            reply = await self.ask("Помогите, пожалуйста")
+        self.assertIn("Что хотите проверить?", reply["text"])
+        self.assertEqual(len(reply["buttons"]), 3)
