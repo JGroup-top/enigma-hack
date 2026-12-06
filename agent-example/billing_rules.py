@@ -357,21 +357,27 @@ def service_request(bill, message_text):
     plain = message_text.lower().replace("ё", "е")
     if re.search(r"\bне\s+(?:надо\s+|нужно\s+)?(?:подключ|отключ|активир|деактив)", plain):
         return message("Ничего не меняю.")
-    stop = re.search(r"отключ|деактив|отпис", plain)
-    action = "deactivate" if stop else "activate"
+    start = re.search(r"\b(?:подключ\w*|активир\w*|перезагруз\w*\s+тариф)\b", plain)
+    stop = re.search(r"\b(?:отключ\w*|деактив\w*|отпис\w*)\b", plain)
     names = [(k, text(v.get("name")).lower().replace("ё", "е")) for k, v in bill.options.items()]
     matches = {k for k, name in names if name and name in plain}
-    if not matches:
-        patterns = {1740: r"\b3\s*г[биг]|3\s*гига", 1249: r"перезагруз\w*\s+тариф",
-                    1244: r"мобильн\w*\s+интернет", 2027: r"доступн\w*\s+интернет",
-                    2101: r"мелоди\w*\s+вместо\s+гудка", 2102: r"гороскоп\s+дня"}
-        matches = {k for k, pattern in patterns.items() if re.search(pattern, plain)}
-    if len(matches) != 1 or re.search(r"\b(?:все|всё|любую|каждую)\b", plain):
+    patterns = {1740: r"\b3\s*г[биг]|3\s*гига", 1249: r"перезагруз\w*\s+тариф",
+                1244: r"мобильн\w*\s+интернет", 2027: r"доступн\w*\s+интернет",
+                2101: r"мелоди\w*\s+вместо\s+гудка", 2102: r"гороскоп\s+дня"}
+    matches.update(k for k, pattern in patterns.items() if re.search(pattern, plain))
+    if len(matches) != 1 or bool(start) == bool(stop) or re.search(r"\b(?:все|всё|любую|каждую)\b", plain):
         return message("Уточните, какую одну услугу хотите подключить или отключить.")
+    action = "deactivate" if stop else "activate"
     sid = matches.pop()
     observed = any(code(o.get("service_id")) == sid for o in records(mapping(bill.profile.get("detalization")).get("operations")))
     offered = bill.service(sid, action, observed_charge=observed)
     if not offered:
+        option = bill.options.get(sid, {})
+        name = text(option.get("name"))
+        if name and action == "activate" and option.get("is_active") is True:
+            return message(f"«{name}» уже подключена на вашем номере.")
+        if name and action == "deactivate" and option.get("is_active") is False:
+            return message(f"«{name}» сейчас не подключена.")
         return message("Для этого номера действие с указанной услугой недоступно.")
     description, button = offered
     return message(description + " Изменение произойдёт только после кнопки и кода из SMS.", [button])

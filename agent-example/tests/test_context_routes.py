@@ -260,3 +260,39 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         from context_routes import is_tariff_change, normalize
         for phrase in ("Не хочу менять тариф", "Не надо поменять тариф", "Почему поменяли тариф?"):
             self.assertFalse(is_tariff_change(normalize(phrase)), phrase)
+
+    @staticmethod
+    def melody_profile(active=False):
+        snapshot = profile()
+        snapshot["available_services"].append({
+            "id": 2101, "name": "Мелодия вместо гудка", "price_rub": 3,
+            "period": "в сутки", "conditions": "Мелодия для звонящих вместо гудка.",
+            "is_active": active, "can_activate": not active, "can_deactivate": active,
+        })
+        return snapshot
+
+    async def test_melody_request_from_screenshot_reads_actual_service_offer(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=self.melody_profile())) as stand, \
+                patch.object(agent, "classify", AsyncMock()) as classifier:
+            for phrase in ("Давай подклюсим мелодию вместо гудка", "Давай подключим мелодию вместо гудка"):
+                reply = await self.ask(phrase, as_history("Какие услуги есть?", "Доступные услуги\nМелодия вместо гудка"))
+                self.assertIn("3,00 ₽ (в сутки)", reply["text"])
+                self.assertIn("Мелодия для звонящих", reply["text"])
+                self.assertIn("код", reply["text"])
+                self.assertEqual(len(reply["buttons"]), 1)
+                self.assertEqual((reply["buttons"][0]["service_id"], reply["buttons"][0]["action"]), (2101, "activate"))
+        self.assertEqual([x.args for x in stand.await_args_list],
+                         [("GET", "/profile", "Bearer test")] * 2)
+        classifier.assert_not_awaited()
+
+    async def test_existing_melody_is_not_offered_for_activation_again(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=self.melody_profile(active=True))):
+            answer = await self.ask("Подключи мелодию вместо гудка")
+        self.assertIn("уже подключена", answer["text"])
+        self.assertNotIn("buttons", answer)
+
+    async def test_mixed_service_actions_never_get_a_service_button(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=self.melody_profile())) as stand:
+            answer = await self.ask("Подключи мелодию вместо гудка и отключи Гороскоп дня")
+        self.assertNotIn("buttons", answer)
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer test")

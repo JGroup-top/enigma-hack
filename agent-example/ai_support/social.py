@@ -36,7 +36,7 @@ REPLIES = {
 # Restrict the classifier to short unresolved messages without identifiers or service cues.
 # There is deliberately no requirement for specific greeting words.
 _SHORT_CHAT = re.compile(r"[а-яёa-z ,.?!…–—’'-]{1,160}", re.IGNORECASE)
-_SERVICE_CUE = re.compile(r"\b(?:баланс\w*|сч[её]т\w*|услуг\w*|тариф\w*|минут\w*|гиг\w*|интернет\w*|инет\w*|связ\w*|смс|номер\w*|сим\w*|плат\w*|спис\w*|подключ\w*|отключ\w*|пополн\w*|роуминг\w*|оператор\w*|звон\w*|блокир\w*|страниц\w*|договор\w*|мотив\w*)\b")
+_SERVICE_CUE = re.compile(r"\b(?:баланс\w*|сч[её]т\w*|услуг\w*|тариф\w*|минут\w*|гиг\w*|интернет\w*|инет\w*|связ\w*|смс|номер\w*|сим\w*|плат\w*|спис\w*|подключ\w*|отключ\w*|пополн\w*|роуминг\w*|оператор\w*|звон\w*|блокир\w*|мелоди\w*|гуд\w*|гороскоп\w*|страниц\w*|договор\w*|мотив\w*)\b")
 _EMOJI = "👋🙂😊😀😃😄🙌🤝👍🙏✨❤️\ufe0f"
 _LABELS = "|".join((*REPLIES, "clarify", "support"))
 
