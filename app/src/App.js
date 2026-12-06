@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import StatusBar from './components/StatusBar';
 import TabBar from './components/TabBar';
 import AccountMenu from './components/AccountMenu';
@@ -9,14 +9,12 @@ import ChatScreen from './screens/ChatScreen';
 import LoginScreen from './screens/LoginScreen';
 import { getSession, getProfile, getToken } from './stand';
 import { proactiveHint } from './agent';
-import { historyKey } from './chatHistory';
 
 // Макет приложения Мотива: Главная (данные со стенда), Поддержка, чат с агентом.
 export default function App() {
   const [authed, setAuthed] = useState(() => !!getSession());
-  const [screen, setScreen] = useState(() => getSession() && window.history.state?.screen === 'chat' ? 'chat' : 'home');
-  const [prev, setPrev] = useState(() => window.history.state?.from === 'support' ? 'support' : 'home');
-  const accountEpoch = useRef(0);
+  const [screen, setScreen] = useState('home');
+  const [prev, setPrev] = useState('home');
   const [seed, setSeed] = useState(null);
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
@@ -25,22 +23,11 @@ export default function App() {
   const [topUp, setTopUp] = useState(false);
 
   const loadProfile = useCallback(() => {
-    const epoch = accountEpoch.current;
     setProfileError('');
     return getProfile()
-      .then((p) => {
-        if (epoch !== accountEpoch.current) return null;
-        setProfile(p);
-        return p;
-      })
+      .then((p) => { setProfile(p); return p; })
       .catch((e) => {
-        if (epoch !== accountEpoch.current) return null;
-        if (e.status === 401) {
-          accountEpoch.current += 1;
-          setProfile(null);
-          setAuthed(false);
-          return null;
-        }
+        if (e.status === 401) { setAuthed(false); return null; }
         setProfileError(e.message);
         return null;
       });
@@ -50,11 +37,8 @@ export default function App() {
     if (!authed) return;
     setProfile(null);
     setHint(null);
-    const epoch = accountEpoch.current;
     loadProfile().then((p) => {
-      if (p) proactiveHint({ profile: p, token: getToken() }).then((result) => {
-        if (epoch === accountEpoch.current) setHint(result);
-      }).catch(() => {});
+      if (p) proactiveHint({ profile: p, token: getToken() }).then(setHint).catch(() => {});
     });
   }, [authed, loadProfile]);
 
@@ -68,20 +52,11 @@ export default function App() {
   }, [authed, loadProfile]);
 
   const goChat = (text = null, from = 'home') => { setSeed(text); setPrev(from); setScreen('chat'); };
-  const logout = () => {
-    accountEpoch.current += 1;
-    setAuthed(false); setProfile(null); setSeed(null); setScreen('home');
-    window.history.replaceState({ screen: 'home' }, '');
-  };
-  const leaveChat = () => {
-    window.history.replaceState({ screen: prev }, '');
-    setScreen(prev);
-  };
-  const chatHistoryKey = historyKey(profile?.owner?.msisdn);
+  const logout = () => { setAuthed(false); setProfile(null); setScreen('home'); };
 
   useEffect(() => {
     if (screen !== 'chat') return undefined;
-    if (window.history.state?.screen !== 'chat') window.history.pushState({ screen, from: prev }, '');
+    window.history.pushState({ screen }, '');
     const onPop = () => setScreen(prev);
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -108,10 +83,10 @@ export default function App() {
               <TabBar active="support" onNavigate={setScreen} />
             </>
           )}
-          {authed && screen === 'chat' && ((profile || profileError) ? (
-            <ChatScreen key={chatHistoryKey || 'ephemeral'} storageKey={chatHistoryKey} seed={seed}
-              onConsumeSeed={() => setSeed(null)} onBack={leaveChat} onProfileChanged={loadProfile} />
-          ) : <div className="screen-body"><div className="typing"><span /><span /><span /></div></div>)}
+          {authed && screen === 'chat' && (
+            <ChatScreen seed={seed} onConsumeSeed={() => setSeed(null)} onBack={() => setScreen(prev)}
+              onProfileChanged={loadProfile} />
+          )}
           {topUp && <TopUpSheet onClose={() => setTopUp(false)} onDone={() => { setTopUp(false); loadProfile(); }} />}
           {menu && <AccountMenu onClose={() => setMenu(false)} onChanged={loadProfile} onLogout={() => { setMenu(false); logout(); }} />}
         </div>

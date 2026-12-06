@@ -15,7 +15,7 @@ from ai_support.apn_help import apn_answer, apn_help_reply, is_apn_question
 from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_reply
 from ai_support.charge_explanation import charge_for_reply, explain_charge
 from ai_support.money_questions import explicit_money_route
-from ai_support.roaming import is_roaming_question, roaming_answer
+from ai_support.roaming import is_roaming_question, resolve_roaming, roaming_answer
 from ai_support.route_fallback import model_route
 from ai_support.social import REPLIES as SOCIAL_REPLIES, classify_social
 from ai_support.support_scope import detect_support_scope, off_topic_reply
@@ -156,9 +156,10 @@ async def handle(msg: ChatIn, token: str):
         yield {"type": "message", "text": "Возможно, вы имели в виду один из этих вариантов?",
                "buttons": [{"kind": "reply", "label": q, "text": q} for q in choices]}
         return
-    elif is_roaming_question(normalized, msg.history, local_route[0]):
+    elif (is_roaming_question(normalized, msg.history, local_route[0])
+          and (roaming := await resolve_roaming(normalized, msg.history, llm if configured else None))[0]):
         yield {"type": "status", "label": "Ищу условия роуминга в базе знаний…"}
-        yield {"type": "message", "text": await roaming_answer(normalized, token, stand)}
+        yield {"type": "message", "text": await roaming_answer(roaming[1], token, stand)}
         return
     elif is_apn_question(normalized, local_route[0]):
         yield {"type": "status", "label": "Ищу настройки APN в базе знаний…"}

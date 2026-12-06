@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import json
 import os
 import unittest
 
@@ -79,6 +80,40 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
             standalone = await self.ask("Египет", as_history("Привет", "Здравствуйте. Чем помочь?"))
             self.assertNotIn("в Египте", standalone["text"])
             self.assertEqual(stand.await_count, 4)
+
+    async def test_roaming_model_receives_dialogue_context_for_country_outside_local_list(self):
+        first = "Вы спрашиваете о роуминге. Для какой страны нужны условия связи?"
+        history = as_history("Какой роуминг?", first)
+        kb = {"results": [{"title": "Роуминг", "text": "Роуминг в Норвегии доступен."}]}
+        llm = AsyncMock(side_effect=['{"intent":"new_country","country":"Норвегии"}',
+                                     '{"intent":"same_country"}'])
+        with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", llm), \
+                patch.object(agent, "stand", AsyncMock(return_value=kb)) as stand, \
+                patch.object(agent, "classify_social", AsyncMock()) as social:
+            reply = await self.ask("А что насчёт Норвегии?", history)
+            self.assertIn("Роуминг в Норвегии доступен", reply["text"])
+            again = await self.ask("а почём звонки?", as_history("А что насчёт Норвегии?", reply["text"]))
+            self.assertIn("Роуминг в Норвегии доступен", again["text"])
+        first_context = json.loads(llm.await_args_list[0].args[0][1]["content"])
+        self.assertTrue(first_context["asked_for_country"])
+        self.assertTrue(first_context["roaming_context"])
+        self.assertEqual(json.loads(llm.await_args_list[1].args[0][1]["content"])["previous_country"], "Норвегии")
+        self.assertEqual([x.args[1] for x in stand.await_args_list], ["/kb/search", "/kb/search"])
+        social.assert_not_awaited()
+
+    async def test_roaming_model_cannot_invent_country_or_intercept_explicit_billing(self):
+        first = "Вы спрашиваете о роуминге. Для какой страны нужны условия связи?"
+        history = as_history("Какой роуминг?", first)
+        model = AsyncMock(return_value='{"intent":"new_country","country":"Норвегия","price":1}')
+        with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", model), \
+                patch.object(agent, "stand", AsyncMock(return_value=profile())) as stand:
+            rejected = await self.ask("а что там?", history)
+            self.assertEqual(rejected["text"], first)
+            stand.assert_not_awaited()
+            billing = await self.ask("Какой у меня баланс?", history)
+            self.assertEqual(billing["rows"][0]["label"], "Баланс")
+        model.assert_awaited_once()
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
 
     async def test_roaming_country_only_query_and_scoped_evidence(self):
         generic = {"results": [{"title": "Роуминг", "text": "Роуминг в Турции доступен."}]}
