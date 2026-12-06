@@ -60,6 +60,24 @@ def is_roaming_question(message: str, history: list[dict], local_intent: str) ->
     return local_intent == "clarify" and reply.casefold().startswith(ROAMING_REPLY.casefold()) and len(message) <= 160
 
 
+def country_mentions(name: str) -> re.Pattern[str]:
+    # The model can return nominative (Норвегия) even when the user used
+    # a Russian case form (Норвегии). Match an explicit, restricted ending.
+    endings = {
+        "ия": r"и(?:я|и|ю|ей|е)",
+        "ья": r"ь(?:я|и|ю|ей|е)",
+    }
+    source = re.escape(name)
+    for ending, pattern in endings.items():
+        if name.casefold().endswith(ending):
+            source = re.escape(name[:-len(ending)]) + pattern
+            break
+    else:
+        if name[-1].casefold() in "бвгджзклмнпрстфхцчшщ" and len(name) >= 4:
+            source += r"(?:а|у|е|ом)?"
+    return re.compile(rf"\b{source}\b", re.IGNORECASE)
+
+
 async def resolve_roaming(message: str, history: list[dict], call_model) -> tuple[bool, Destination | None]:
     """Resolve the current turn; the model can only identify a destination, never provide prices."""
     direct = bool(ROAMING.search(message))
@@ -97,7 +115,7 @@ async def resolve_roaming(message: str, history: list[dict], call_model) -> tupl
         {"role": "system", "content": (
             "Ты извлекаешь страну для вопроса об условиях роуминга. "
             "Вход — JSON с последней репликой абонента и контекстом. "
-            "Выход — только JSON {\"intent\":\"new_country\",\"country\":\"буквально из реплики\"}, "
+            "Выход — только JSON {\"intent\":\"new_country\",\"country\":\"название страны из реплики в именительном падеже\"}, "
             "или {\"intent\":\"same_country\"} для уточнения про уже выбранную страну, "
             "{\"intent\":\"clarify\"} если речь о роуминге без однозначной страны, "
             "или {\"intent\":\"unrelated\"} при смене темы или обычном приветствии. "
@@ -119,15 +137,15 @@ async def resolve_roaming(message: str, history: list[dict], call_model) -> tupl
         country = decision.get("country")
         if isinstance(country, str):
             country = country.strip()
-            if re.fullmatch(r"[а-яё]{2,24}(?:[ -][а-яё]{2,24}){0,3}", country, re.IGNORECASE) and len(country) <= 36 and \
-                    re.search(rf"(?<![а-яё]){re.escape(country)}(?![а-яё])", message, re.IGNORECASE):
-                name = country.title()
-                return True, destination_from_message(country) or Destination(
-                    name, f": {name}", re.compile(rf"\b{re.escape(country)}\b", re.IGNORECASE))
+            if len(country) <= 36 and re.fullmatch(r"[а-яё]{2,24}(?:[ -][а-яё]{2,24}){0,3}", country, re.IGNORECASE):
+                matcher = country_mentions(country)
+                if matcher.search(message):
+                    name = country.title()
+                    return True, destination_from_message(country) or Destination(name, f": {name}", matcher)
     if intent == "same_country" and safe_previous:
-        return True, cached or Destination(safe_previous, f": {safe_previous}",
-            re.compile(rf"\b{re.escape(safe_previous)}\b", re.IGNORECASE))
-    return bool(direct or intent == "clarify" or (reply == COUNTRY_PROMPT and intent != "unrelated")), None
+        return True, cached or Destination(safe_previous, f": {safe_previous}", country_mentions(safe_previous))
+    return bool(direct or intent == "clarify" or
+                (contextual and intent != "unrelated" and (reply == COUNTRY_PROMPT or intent == "new_country"))), None
 
 
 def country_excerpt(payload: dict, destination: Destination) -> str | None:

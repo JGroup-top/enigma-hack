@@ -85,7 +85,7 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         first = "Вы спрашиваете о роуминге. Для какой страны нужны условия связи?"
         history = as_history("Какой роуминг?", first)
         kb = {"results": [{"title": "Роуминг", "text": "Роуминг в Норвегии доступен."}]}
-        llm = AsyncMock(side_effect=['{"intent":"new_country","country":"Норвегии"}',
+        llm = AsyncMock(side_effect=['{"intent":"new_country","country":"Норвегия"}',
                                      '{"intent":"same_country"}'])
         with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", llm), \
                 patch.object(agent, "stand", AsyncMock(return_value=kb)) as stand, \
@@ -97,7 +97,7 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         first_context = json.loads(llm.await_args_list[0].args[0][1]["content"])
         self.assertTrue(first_context["asked_for_country"])
         self.assertTrue(first_context["roaming_context"])
-        self.assertEqual(json.loads(llm.await_args_list[1].args[0][1]["content"])["previous_country"], "Норвегии")
+        self.assertEqual(json.loads(llm.await_args_list[1].args[0][1]["content"])["previous_country"], "Норвегия")
         self.assertEqual([x.args[1] for x in stand.await_args_list], ["/kb/search", "/kb/search"])
         social.assert_not_awaited()
 
