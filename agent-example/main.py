@@ -19,7 +19,7 @@ from ai_support.roaming import is_roaming_question, roaming_answer
 from ai_support.route_fallback import model_route
 from ai_support.social import REPLIES as SOCIAL_REPLIES, classify_social
 from ai_support.support_scope import detect_support_scope, off_topic_reply
-from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, is_tariff_change, normalize
+from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, is_tariff_change, normalize, unlimited_request
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
@@ -140,6 +140,13 @@ async def handle(msg: ChatIn, token: str):
     money = explicit_money_route(normalized, local_route[0])
     if local_route[0] == "handoff":
         intent, fields = local_route
+    elif local_route[0] in {"clarify", "service", "facts"} and (subject := unlimited_request(normalized)):
+        if subject == "unspecified":
+            options = ("Хочу безлимитный интернет", "Хочу безлимитные звонки")
+            yield {"type": "message", "text": "Вы хотите безлимитный интернет или безлимитные звонки?",
+                   "buttons": [{"kind": "reply", "label": q, "text": q} for q in options]}
+            return
+        intent, fields = "unlimited", (subject,)
     elif is_tariff_change(normalized):
         intent, fields = "tariff_change", ()
     elif PAYMENT.search(normalized) or money == "payment_status":

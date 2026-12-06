@@ -343,3 +343,42 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Музыкальный архив", event["text"])
         self.assertIn("4,00 ₽", event["text"])
         self.assertEqual(event["buttons"][0]["service_id"], 113)
+
+    async def test_unlimited_examples_have_relevant_choices_not_generic_buttons(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=profile())) as stand, \
+                patch.object(agent, "classify", AsyncMock()) as classifier:
+            simple = await self.ask("хочу безлемит")
+            data = await self.ask("Хочу интернет безлметиный")
+            package = await self.ask(data["buttons"][0]["text"])
+        self.assertIn("или безлимитные звонки", simple["text"])
+        self.assertEqual([x["text"] for x in simple["buttons"]],
+                         ["Хочу безлимитный интернет", "Хочу безлимитные звонки"])
+        self.assertIn("не вижу безлимитного интернета", data["text"])
+        self.assertEqual(data["buttons"][0]["text"], "Какие интернет-пакеты доступны?")
+        self.assertEqual(package["title"], "Доступные интернет-пакеты")
+        self.assertEqual(package["buttons"][0]["service_id"], 1740)
+        self.assertEqual([x.args for x in stand.await_args_list],
+                         [("GET", "/profile", "Bearer test")] * 2)
+        classifier.assert_not_awaited()
+
+    async def test_unlimited_is_offered_only_when_confirmed_in_profile(self):
+        data = profile()
+        data["available_services"].append({
+            "id": 113, "name": "Безлимитный интернет", "price_rub": 19,
+            "can_activate": True, "is_active": False, "conditions": "Условия стенда.",
+        })
+        with patch.object(agent, "stand", AsyncMock(return_value=data)):
+            result = await self.ask("Хочу безлимитный интернет")
+            data["available_services"][-1]["name"] = "Безлимитный интернет только в соцсетях"
+            limited = await self.ask("Хочу безлимитный интернет")
+        self.assertIn("19,00 ₽", result["text"])
+        self.assertIn("подтверждается кодом из SMS", result["text"])
+        self.assertEqual(result["buttons"][0]["service_id"], 113)
+        self.assertTrue(all(b["kind"] == "reply" for b in limited["buttons"]))
+
+    async def test_unlimited_request_does_not_override_outage_or_pack_balance(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=profile(gb=0, unpaid=True))):
+            outage = await self.ask("Почему не работает безлимитный интернет?")
+            packs = await self.ask("Сколько минут осталось на безлимите?")
+        self.assertIn("абонплата не списалась", outage["text"])
+        self.assertEqual(packs["type"], "card")

@@ -260,6 +260,43 @@ class Billing:
                     rows.append((label, offer[0]))
         return card("Доступные услуги", rows)
 
+    def unlimited(self, subject):
+        internet = subject == "internet"
+        # Do not present a bundle for a single site/app as unlimited internet.
+        name_pattern = (r"безлимитный интернет|безлимитный мобильный интернет|интернет без ограничений"
+                        if internet else r"безлимитные звонки|безлимитные звонки внутри сети|звонки без ограничений")
+        candidates = [
+            (sid, option) for sid, option in self.options.items()
+            if sid in SERVICE_IDS and re.fullmatch(name_pattern, text(option.get("name")).casefold())
+        ]
+        for _, option in candidates:
+            if option.get("is_active") is True:
+                conditions = text(option.get("conditions"))
+                return message(f"«{text(option.get('name'))}» уже подключён на вашем номере."
+                               + (f" {conditions}" if conditions else ""))
+        options = [v for sid, _ in candidates if (v := self.service(sid, "activate"))]
+        if options:
+            details = "\n".join(desc for desc, _ in options)
+            return message(f"Есть доступный вариант:\n{details}\nПодключение подтверждается кодом из SMS.",
+                           [button for _, button in options])
+        alternative = "Какие интернет-пакеты доступны?" if internet else "Сколько минут осталось?"
+        subject_text = "безлимитного интернета" if internet else "безлимитных звонков"
+        return message(f"В доступных услугах вашего номера не вижу {subject_text}. Могу показать ближайшие варианты или условия текущего тарифа.",
+                       [{"kind": "reply", "label": q, "text": q} for q in (alternative, "Какой у меня тариф?")])
+
+    def internet_packs(self):
+        packages = []
+        for sid, option in self.options.items():
+            name = text(option.get("name")).casefold()
+            if sid == 1740 or ("пакет" in name and re.search(r"интернет|трафик|\bгб\b", name)):
+                if offered := self.service(sid, "activate"):
+                    packages.append(offered)
+        if not packages:
+            return message("В доступных услугах вашего номера нет дополнительных интернет-пакетов.",
+                           [{"kind": "reply", "label": "Какой у меня тариф?", "text": "Какой у меня тариф?"}])
+        return card("Доступные интернет-пакеты", [("Пакет", desc) for desc, _ in packages],
+                    [button for _, button in packages])
+
     def charges(self, question):
         ops = records(mapping(self.profile.get("detalization")).get("operations"))
         if not ops:
@@ -447,6 +484,8 @@ def route(question):
         return "internet", set()
     if re.search(r"(?:почему|за что).*(?:спис|снял|удерж)|куда.*(?:деньг|спис)|детализац|оспор", value):
         return "charges", set()
+    if re.search(r"какие\s+интернет[ -]пакеты\s+доступны", value):
+        return "internet_packs", ()
     if re.search(r"(?:доступн|какие).*услуг", value) or re.search(r"какие.{0,50}(?:подключ|отключ)", value):
         return "available", set()
     if re.search(r"подключ|отключ|активир|деактив|перезагруз\w*\s+тариф|отпис", value):
@@ -485,6 +524,10 @@ def respond(bill, intent, question, fields=(), links=None):
         return service_request(bill, question)
     if intent == "available":
         return bill.available()
+    if intent == "unlimited":
+        return bill.unlimited(next(iter(fields)))
+    if intent == "internet_packs":
+        return bill.internet_packs()
     if intent == "topup":
         reason = "unpaid" if code(bill.roaming.get("status_id")) == 3 else "debt"
         minimum = bill.minimum(reason)

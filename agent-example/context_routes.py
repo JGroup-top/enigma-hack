@@ -1,7 +1,7 @@
 """Normalize common typos and resolve short, read-only chat follow-ups."""
 import re
 
-from ai_support.fuzzy import correct_words, token_cost
+from ai_support.fuzzy import correct_words, token_cost, words
 from billing_rules import route
 
 # Canonical intent words and inflections, not a catalogue of misspellings.
@@ -89,3 +89,22 @@ def is_tariff_change(normalized: str) -> bool:
             ):
                 return True
     return False
+
+
+_UNLIMITED_FORMS = ("безлимит", "безлимитный", "безлимитные", "безлимитного", "безлимитных", "безлимитка")
+_UNLIMITED_CANCEL = re.compile(r"\b(?:отключ\w*|убра\w*|убери|отмен\w*|не\s+(?:хочу|нуж\w*))\b")
+
+
+def unlimited_request(normalized: str) -> str | None:
+    if _UNLIMITED_CANCEL.search(normalized) or re.search(
+        r"\bсколько\b[^.!?]{0,48}\b(?:остал\w*|доступно)\b", normalized
+    ):
+        return None
+    if not any(token_cost(word, form, percent=30) is not None
+               for word in words(normalized) for form in _UNLIMITED_FORMS):
+        return None
+    data = bool(re.search(r"\b(?:интернет\w*|инет|трафик\w*)\b", normalized))
+    calls = bool(re.search(r"\b(?:звон\w*|минут\w*|вызов\w*)\b", normalized))
+    if data != calls:
+        return "internet" if data else "calls"
+    return "unspecified"
