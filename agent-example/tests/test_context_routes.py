@@ -93,8 +93,9 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("абонплата не списалась", result["text"])
         stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
 
-    async def test_social_replies_do_not_call_model_or_billing(self):
-        with patch.object(agent, "stand", AsyncMock()) as stand, \
+    async def test_social_fallback_without_provider(self):
+        with patch.object(agent, "gigachat", None), patch.object(agent, "LLM_BASE_URL", ""), \
+                patch.object(agent, "stand", AsyncMock()) as stand, \
                 patch.object(agent, "classify", AsyncMock()) as classify, \
                 patch.object(agent, "llm", AsyncMock()) as llm:
             hi = await self.ask("Привет!")
@@ -133,3 +134,43 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
             {"role": "user", "content": "тариф", "metadata": "untrusted"},
         ])
         self.assertEqual(model.history, [{"role": "user", "content": "тариф"}])
+
+    async def test_social_model_answers_without_billing_or_raw_chat(self):
+        llm = AsyncMock(side_effect=[
+            "Добрый день! Я виртуальный помощник Мотива.",
+            "У меня всё замечательно, спасибо!",
+            "Всегда пожалуйста!",
+        ])
+        with patch.object(agent, "gigachat", object()), \
+                patch.object(agent, "llm", llm), \
+                patch.object(agent, "stand", AsyncMock()) as stand, \
+                patch.object(agent, "classify", AsyncMock()) as classify:
+            hi = await self.ask("Приветик")
+            how = await self.ask("Ну, как настроение?", as_history("приватная реплика", "ответ"))
+            thanks = await self.ask("Спасибо за помощь")
+        for reply, wording in ((hi, "Добрый день"), (how, "всё замечательно"), (thanks, "Всегда пожалуйста!")):
+            self.assertIn(wording, reply["text"])
+            ending = "Чем могу помочь?" if reply is hi else "Чем могу помочь с услугами Мотива?"
+            self.assertTrue(reply["text"].endswith(ending))
+        self.assertNotIn("!.", how["text"])
+        self.assertNotIn("приватная реплика", str(llm.call_args_list))
+        self.assertNotIn("Ну, как настроение?", str(llm.call_args_list))
+        self.assertEqual(llm.await_count, 3)
+        stand.assert_not_awaited()
+        classify.assert_not_awaited()
+
+    async def test_social_model_failure_or_offtopic_sentence_falls_back(self):
+        llm = AsyncMock(side_effect=[RuntimeError("test failure"), "А у вас как дела?"])
+        with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", llm):
+            for _ in range(2):
+                reply = await self.ask("Как дела?")
+                self.assertEqual(reply["text"], "Всё отлично, спасибо! Чем могу помочь с услугами Мотива?")
+
+    async def test_greeting_with_billing_question_does_not_use_social_model(self):
+        with patch.object(agent, "gigachat", object()), \
+                patch.object(agent, "llm", AsyncMock()) as llm, \
+                patch.object(agent, "stand", AsyncMock(return_value=profile())) as stand:
+            answer = await self.ask("Привет, какой у меня баланс?")
+        self.assertIn("Баланс", [r["label"] for r in answer["rows"]])
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
+        llm.assert_not_awaited()

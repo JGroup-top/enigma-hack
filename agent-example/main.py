@@ -15,8 +15,9 @@ from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_rep
 from ai_support.charge_explanation import charge_for_reply, explain_charge
 from ai_support.money_questions import explicit_money_route
 from ai_support.roaming import is_roaming_question, roaming_answer
+from ai_support.social import friendly_reply, social_topic
 from ai_support.support_scope import detect_support_scope, off_topic_reply
-from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, normalize, social_reply
+from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, normalize
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
@@ -117,16 +118,16 @@ async def handle(msg: ChatIn, token: str):
     if local_route[0] == "number":
         yield respond(None, "number", msg.message)
         return
-    friendly = social_reply(normalized)
-    if friendly is not None:
-        yield {"type": "message", "text": friendly}
+    configured = gigachat is not None or bool(LLM_BASE_URL and LLM_MODEL)
+    social = social_topic(normalized)
+    if social is not None:
+        yield {"type": "message", "text": await friendly_reply(social, llm if configured else None)}
         return
     if msg.message.strip().casefold() == "/demo-internet" and INTERNET_DEMO_MODE in {"fixture", "model"}:
         async for event in internet_demo_events(llm if INTERNET_DEMO_MODE == "model" else None):
             yield event
         return
 
-    configured = gigachat is not None or bool(LLM_BASE_URL and LLM_MODEL)
     scope = detect_support_scope(normalized, local_route[0])
     if scope == "off_topic":
         yield {"type": "message", "text": await off_topic_reply(llm if configured else None)}
