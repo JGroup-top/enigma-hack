@@ -8,7 +8,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ai_support.apn_help import apn_answer, apn_help_reply, is_apn_question
 from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_reply
@@ -16,7 +16,7 @@ from ai_support.charge_explanation import charge_for_reply, explain_charge
 from ai_support.money_questions import explicit_money_route
 from ai_support.roaming import is_roaming_question, roaming_answer
 from ai_support.support_scope import detect_support_scope, off_topic_reply
-from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, normalize
+from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, normalize, social_reply
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
@@ -38,8 +38,20 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 
 class ChatIn(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=4000)
     history: list[dict] = Field(default_factory=list)
+
+    @field_validator("history", mode="before")
+    @classmethod
+    def clean_history(cls, value):
+        if not isinstance(value, list):
+            return value  # Pydantic rejects invalid input types.
+        return [
+            {"role": item["role"], "content": item["content"][:2000]}
+            for item in value[-24:]
+            if isinstance(item, dict) and item.get("role") in ("user", "assistant")
+            and isinstance(item.get("content"), str)
+        ]
 
 
 def sse(ev: dict) -> str:
@@ -47,14 +59,16 @@ def sse(ev: dict) -> str:
 
 
 async def stand(method: str, path: str, token: str, **kw) -> dict:
-    # Повторять можно лишь чтение: повтор POST после таймаута способен создать действие дважды.
+    # Enforce the chat's read-only boundary, even if a future route is incorrect.
+    if method.upper() != "GET" or path not in {"/profile", "/kb/search"}:
+        raise ValueError("Unsupported billing operation")
     timeout = httpx.Timeout(12, connect=3, read=8, write=3, pool=3)
     transport = kw.pop("transport", None)
     async with httpx.AsyncClient(base_url=STAND_URL, timeout=timeout, transport=transport) as c:
-        for attempt in range(2 if method.upper() == "GET" else 1):
+        for attempt in range(2):
             try:
-                r = await c.request(method, path, headers={"Authorization": token}, **kw)
-                if r.status_code in (502, 503, 504) and attempt == 0 and method.upper() == "GET":
+                r = await c.get(path, headers={"Authorization": token}, **kw)
+                if r.status_code in (502, 503, 504) and attempt == 0:
                     await asyncio.sleep(.2)
                     continue
                 r.raise_for_status()
@@ -64,7 +78,7 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
                     raise ValueError("Invalid billing response")
                 return data
             except (httpx.TimeoutException, httpx.ConnectError):
-                if attempt or method.upper() != "GET":
+                if attempt:
                     raise
                 await asyncio.sleep(.2)
 
@@ -90,7 +104,7 @@ async def select_route(msg: ChatIn, local_route):
         return "clarify", ()
     prediction = await classify(msg.message, msg.history, threshold=threshold)
     if prediction.decision == "handoff":
-        return "handoff", (prediction.intent_id,)
+        return "offer_handoff", (prediction.intent_id,)
     if prediction.decision != "self" or prediction.intent_id == 0:
         return "clarify", ()
     return BILLING_ROUTES.get(prediction.intent_id, ("unsupported", ()))
@@ -102,6 +116,10 @@ async def handle(msg: ChatIn, token: str):
     yield {"type": "status", "label": "Проверяю запрос…"}
     if local_route[0] == "number":
         yield respond(None, "number", msg.message)
+        return
+    friendly = social_reply(normalized)
+    if friendly is not None:
+        yield {"type": "message", "text": friendly}
         return
     if msg.message.strip().casefold() == "/demo-internet" and INTERNET_DEMO_MODE in {"fixture", "model"}:
         async for event in internet_demo_events(llm if INTERNET_DEMO_MODE == "model" else None):
@@ -141,6 +159,12 @@ async def handle(msg: ChatIn, token: str):
 
     if intent == "clarify":
         yield respond(None, intent, msg.message)
+        return
+    if intent == "offer_handoff":
+        # A classifier suggestion alone must not create a ticket.
+        yield {"type": "message", "text": "Я не уверен, что смогу решить этот вопрос. Позвать оператора?",
+               "buttons": [{"kind": "handoff", "label": "Позвать оператора",
+                            "summary": "Абонент запросил помощь оператора. Агент не менял услуги."}]}
         return
     if intent == "handoff":
         yield {"type": "handoff", "intent": str(next(iter(fields))) if fields else "operator_request",

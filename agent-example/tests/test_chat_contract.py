@@ -16,7 +16,7 @@ def events(response):
 
 
 class ChatContractTests(unittest.IsolatedAsyncioTestCase):
-    async def test_billing_retries_transient_get_and_never_retries_post(self):
+    async def test_billing_retries_transient_get_and_rejects_writes(self):
         calls = []
 
         async def handler(request):
@@ -29,9 +29,11 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("billing", result)
         self.assertEqual(calls, ["GET", "GET"])
         calls.clear()
-        with self.assertRaises(httpx.HTTPStatusError):
-            await agent.stand("POST", "/services/check", "Bearer test", transport=httpx.MockTransport(handler))
-        self.assertEqual(calls, ["POST"])
+        for method, path in (("POST", "/services/check"), ("POST", "/services/confirm"),
+                             ("POST", "/payment/link"), ("GET", "/sms")):
+            with self.subTest(method=method, path=path), self.assertRaises(ValueError):
+                await agent.stand(method, path, "Bearer test", transport=httpx.MockTransport(handler))
+        self.assertEqual(calls, [])
 
     async def test_billing_invalid_response_is_not_used(self):
         with self.assertRaises(ValueError):
@@ -191,9 +193,9 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["type"], "message")
                     self.assertIn(text, result["text"])
                 else:
-                    self.assertEqual(result["type"], "handoff")
-                    self.assertEqual(result["intent"], "4")
-                    self.assertEqual(result["checked"], [])
+                    self.assertEqual(result["type"], "message")
+                    self.assertEqual(result["buttons"][0]["kind"], "handoff")
+                    self.assertIn("Позвать оператора?", result["text"])
 
     async def test_explicit_billing_routes_not_in_classifier_labels(self):
         for phrase, result_type in [

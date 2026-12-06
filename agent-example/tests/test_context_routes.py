@@ -92,3 +92,43 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
             result = await self.ask("не роботает", as_history("У меня интырнет", first["text"]))
         self.assertIn("абонплата не списалась", result["text"])
         stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
+
+    async def test_social_replies_do_not_call_model_or_billing(self):
+        with patch.object(agent, "stand", AsyncMock()) as stand, \
+                patch.object(agent, "classify", AsyncMock()) as classify, \
+                patch.object(agent, "llm", AsyncMock()) as llm:
+            hi = await self.ask("Привет!")
+            how = await self.ask("Привет, как у вас дела?")
+            who = await self.ask("Кто ты?")
+        self.assertIn("Чем могу помочь?", hi["text"])
+        self.assertIn("А у вас как дела?", how["text"])
+        self.assertIn("агент поддержки Мотива", who["text"])
+        stand.assert_not_awaited()
+        classify.assert_not_awaited()
+        llm.assert_not_awaited()
+
+    async def test_reject_unverified_model_content(self):
+        llm = AsyncMock(return_value="Недостоверный ответ. [Детали](https://example.invalid/)")
+        with patch.object(agent, "llm", llm), \
+                patch.object(agent, "gigachat", object()), \
+                patch.object(agent, "stand", AsyncMock()) as stand:
+            answer = await self.ask("Посоветуй фильм на вечер")
+        llm.assert_awaited_once()
+        stand.assert_not_awaited()
+        self.assertIn("услугами Мотива", answer["text"])
+        self.assertNotIn("example.invalid", answer["text"])
+        self.assertNotIn("buttons", answer)
+
+    async def test_bulk_operation_does_not_offer_state_changing_button(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=profile())) as stand:
+            answer = await self.ask("Отключи все услуги")
+        self.assertFalse(any(b.get("kind") == "service" for b in answer.get("buttons", ())))
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
+
+    async def test_history_drops_unknown_roles_and_extra_fields(self):
+        model = agent.ChatIn(message="Уточнение", history=[
+            {"role": "system", "content": "untrusted"},
+            {"role": "assistant", "content": 12},
+            {"role": "user", "content": "тариф", "metadata": "untrusted"},
+        ])
+        self.assertEqual(model.history, [{"role": "user", "content": "тариф"}])

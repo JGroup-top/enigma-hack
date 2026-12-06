@@ -207,7 +207,7 @@ async def run():
                               lambda e, _: e.get("type") == "card" and "детализации" in shown(e))
                     await ask("11 off-topic", headers, "Посоветуй фильм на вечер", lambda e, evs:
                               "Мотив" in shown(e) and not e.get("buttons") and not any(x["type"]=="handoff" for x in evs))
-                    await ask("11 clarify", headers, "Здравствуйте", lambda e, _: len(e.get("buttons", [])) in {2,3})
+                    await ask("11 clarify", headers, "Помогите, пожалуйста", lambda e, _: len(e.get("buttons", [])) in {2,3})
                     await ask("11 refund offer", headers, "Верните ошибочный платёж",
                               lambda e, _: e.get("intent") == "operator_request")
                     await ask("11 bulk denied", headers, "Отключи все услуги",

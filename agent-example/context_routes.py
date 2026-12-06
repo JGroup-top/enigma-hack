@@ -72,3 +72,21 @@ def followup(message, history):
     if DATE.fullmatch(message) and "tariff" in fields and "\nТариф:" in reply:
         return "facts", ("date",)
     return None
+
+
+_GREET = r"(?:привет(?:ик|ствую)?|здравствуй(?:те)?|доброе утро|добрый (?:день|вечер)|здаров(?:а|о)?|здрасте|хай)"
+_SOCIAL = (
+    (re.compile(rf"(?:{_GREET}[,.! ]+)?(?:как (?:у вас |у тебя )?дела|как (?:вы|ты)|как поживаете|как жизнь)[?!. ]*"),
+     "Всё отлично, спасибо! А у вас как дела?"),
+    (re.compile(rf"(?:{_GREET}[,.! ]+)?(?:кто (?:ты|вы)|ты кто|вы кто|ты бот|вы бот)[?!. ]*"),
+     "Я агент поддержки Мотива. Помогу с тарифом, связью, балансом и списаниями."),
+    (re.compile(rf"{_GREET}[?!. ]*"),
+     "Здравствуйте! Я агент поддержки Мотива. Чем могу помочь?"),
+    (re.compile(r"(?:спасибо(?: большое)?|большое спасибо|благодарю(?: вас)?)[?!. ]*"),
+     "Пожалуйста! Если появятся вопросы по услугам Мотива, обращайтесь."),
+)
+
+
+def social_reply(normalized):
+    # Only complete social messages. A greeting plus a real request still routes normally.
+    return next((reply for pattern, reply in _SOCIAL if pattern.fullmatch(normalized)), None)
