@@ -5,6 +5,8 @@ from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import re
 from urllib.parse import urlsplit
 
+from ai_support.fuzzy import window_cost
+
 CENT = Decimal("0.01")
 SERVICE_IDS = {5, 113, 1244, 1249, 1740, 2027, 2101, 2102}
 APN = "Проверьте, что мобильные данные включены, выбрана SIM Мотив и в настройках точки доступа указан APN inet.ycc.ru. Затем выключите и снова включите мобильные данные."
@@ -353,23 +355,69 @@ def charge_date(value):
 
 
 
+_SERVICE_ALIASES = {
+    1740: ("3 гб", "3 гига", "3 гигабайта"),
+    1249: ("перезагрузить тариф", "перезагрузи тариф", "досрочная перезагрузка тарифа"),
+    1244: ("мобильный интернет", "мобильного интернета"),
+    2027: ("доступный интернет", "доступного интернета"),
+    2101: ("мелодия вместо гудка", "мелодию вместо гудка"),
+    2102: ("гороскоп дня",),
+}
+
+
+def service_matches(bill, message_text, percent=20):
+    titles = {sid: list(aliases) for sid, aliases in _SERVICE_ALIASES.items()}
+    for sid, opt in bill.options.items():
+        name = text(opt.get("name"))
+        if name:
+            titles.setdefault(sid, []).append(name)
+    return {
+        sid for sid, variants in titles.items()
+        if any(window_cost(message_text, name, percent) is not None for name in variants)
+    }
+
+
+def clarify_service(bill, candidates, actions, observed):
+    buttons = []
+    for sid in sorted(candidates):
+        for action in actions:
+            step = bill.service(sid, action, observed_charge=sid in observed)
+            if step is not None:
+                verb = "Подключить" if action == "activate" else "Отключить"
+                title = f'{verb} «{text(bill.options[sid]["name"])}»'
+                buttons.append({"kind": "reply", "label": title, "text": title})
+            if len(buttons) >= 3:
+                break
+        if len(buttons) >= 3:
+            break
+    if buttons:
+        return message("Возможно, вы имели в виду один из этих вариантов? Выберите одну услугу и действие.", buttons)
+    question = "Какие услуги можно подключить или отключить?"
+    return message("Уточните, какую услугу хотите подключить или отключить. Могу показать доступные варианты.",
+                   [{"kind": "reply", "label": question, "text": question}])
+
+
 def service_request(bill, message_text):
     plain = message_text.lower().replace("ё", "е")
     if re.search(r"\bне\s+(?:надо\s+|нужно\s+)?(?:подключ|отключ|активир|деактив)", plain):
         return message("Ничего не меняю.")
     start = re.search(r"\b(?:подключ\w*|активир\w*|перезагруз\w*\s+тариф)\b", plain)
     stop = re.search(r"\b(?:отключ\w*|деактив\w*|отпис\w*)\b", plain)
-    names = [(k, text(v.get("name")).lower().replace("ё", "е")) for k, v in bill.options.items()]
-    matches = {k for k, name in names if name and name in plain}
-    patterns = {1740: r"\b3\s*г[биг]|3\s*гига", 1249: r"перезагруз\w*\s+тариф",
-                1244: r"мобильн\w*\s+интернет", 2027: r"доступн\w*\s+интернет",
-                2101: r"мелоди\w*\s+вместо\s+гудка", 2102: r"гороскоп\s+дня"}
-    matches.update(k for k, pattern in patterns.items() if re.search(pattern, plain))
-    if len(matches) != 1 or bool(start) == bool(stop) or re.search(r"\b(?:все|всё|любую|каждую)\b", plain):
-        return message("Уточните, какую одну услугу хотите подключить или отключить.")
+    matches = service_matches(bill, plain)
+    recent_charges = {
+        code(o.get("service_id"))
+        for o in records(mapping(bill.profile.get("detalization")).get("operations"))
+    }
+    if re.search(r"\b(?:все|всё|любую|каждую)\b", plain):
+        return clarify_service(bill, set(), (), recent_charges)
+    if len(matches) != 1 or bool(start) == bool(stop):
+        actions = ("activate",) if start and not stop else (
+            ("deactivate",) if stop and not start else ("activate", "deactivate")
+        )
+        return clarify_service(bill, matches or service_matches(bill, plain, percent=30), actions, recent_charges)
     action = "deactivate" if stop else "activate"
     sid = matches.pop()
-    observed = any(code(o.get("service_id")) == sid for o in records(mapping(bill.profile.get("detalization")).get("operations")))
+    observed = sid in recent_charges
     offered = bill.service(sid, action, observed_charge=observed)
     if not offered:
         option = bill.options.get(sid, {})
@@ -423,10 +471,10 @@ def respond(bill, intent, question, fields=(), links=None):
     if intent == "number":
         return message("Могу показать данные только номера, с которого вы вошли. Номер писать не нужно.")
     if intent == "clarify":
-        return message("Давайте разберёмся. Что хотите проверить?", [
-            {"kind": "reply", "label": "Интернет", "text": "Не работает интернет"},
-            {"kind": "reply", "label": "Баланс", "text": "Проверить баланс"},
-            {"kind": "reply", "label": "Списания", "text": "Почему списали деньги?"}])
+        questions = ("Почему не работает интернет?", "Какой у меня баланс?", "Почему списали деньги?")
+        return message("Что хотите проверить? Возможно, вы имели в виду один из этих вопросов:",
+                       [{"kind": "reply", "label": q, "text": q} for q in questions])
+
     if intent == "internet":
         return bill.internet(links)
     if intent == "facts":

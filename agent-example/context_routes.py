@@ -1,26 +1,19 @@
 """Normalize common typos and resolve short, read-only chat follow-ups."""
 import re
 
+from ai_support.fuzzy import correct_words, token_cost
 from billing_rules import route
 
-TYPOS = (
-    (r"\b(?:подклю[сш]|подклч|подкюч|подлюч)(?=(?:ить|ите|им|и|у)\b)", "подключ"),
-    (r"\b(?:отклю[сш]|отклч|откюч|отлюч)(?=(?:ить|ите|им|и|у)\b)", "отключ"),
-    (r"\b(?:интирнет|интернт|интерент|интеренет|интырнет|интерет|интрнет|интрэнет|инэт)\b", "интернет"),
-    (r"\b(?:роботает|работаит|работет|рабтает|работаает|рабатает)\b", "работает"),
-    (r"\b(?:баланас|балоанс|баланc|боланс|бланс|балнс)\b", "баланс"),
-    (r"\b(?:трофик|трафек)\b", "трафик"),
-    (r"\b(?:тарив|тарифв|тарифф)\b", "тариф"),
-    (r"\b(?:скока|скок|сколька|сколко)\b", "сколько"),
-    (r"\b(?:осталос|осталосьь|асталось)\b", "осталось"),
-    (r"\b(?:минт|менут|минуд)\b", "минут"),
-    (r"\b(?:спесали|списалиь|списле|списалися)\b", "списали"),
-    (r"\b(?:роуменг|роумнг|роуменг|рауминг)\b", "роуминг"),
-    (r"\b(?:турцыи|турцый|турцйи|турци)\b", "турции"),
-    (r"\b(?:праша|прошл|проша)\s+(ли\s+)?(оплата|платеж)\b", r"прошла \1\2"),
-)
+# Canonical intent words and inflections, not a catalogue of misspellings.
+_INTENT_WORDS = frozenset({
+    "интернет", "инет", "работает", "баланс", "трафик", "тариф", "сколько", "осталось",
+    "минут", "списали", "роуминг", "турции", "прошла", "прошел", "оплатилось",
+    "пополнить", "подключить", "подключите", "подключи", "подключим", "подключу",
+    "отключить", "отключите", "отключи", "отключим", "отключу",
+})
+_COLLOQUIAL_HOW_MUCH = re.compile(r"\b(?:скока|скок)\b")
 PAYMENT = re.compile(
-    r"\bоплатил(?:ось|ост|ос)\b"
+    r"\bоплатилось\b"
     r"|\b(?:прош[еёл]\w*|зачисл\w*|поступ\w*|дош[еёл]\w*|проведен\w*|статус)\b"
     r"[^.!?]{0,40}\b(?:оплат\w*|платеж\w*|пополнен\w*)\b"
     r"|\b(?:оплат\w*|платеж\w*|пополнен\w*)\b[^.!?]{0,40}"
@@ -39,9 +32,8 @@ DATE = re.compile(r"(?:а\s+)?(?:когда|какого числа)(?:\s+это
 
 def normalize(message):
     result = " ".join(message.casefold().replace("ё", "е").split())
-    for bad, good in TYPOS:
-        result = re.sub(bad, good, result)
-    return result
+    return correct_words(_COLLOQUIAL_HOW_MUCH.sub("сколько", result), _INTENT_WORDS)
+
 
 
 def last_pair(history):
@@ -81,22 +73,6 @@ _TARIFF_NOUNS = ("тариф", "тарифа", "тарифом", "тарифны
 _PAST_TARIFF = re.compile(r"\b(?:почему|за что)\b[^.!?]{0,40}\b(?:сменили|поменяли|заменили|переключили|изменился|поменялся)\b")
 
 
-def _one_edit(a: str, b: str) -> bool:
-    if a == b:
-        return True
-    if len(a) > len(b):
-        a, b = b, a
-    if len(b) - len(a) > 1:
-        return False
-    if len(a) != len(b):
-        return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
-    different = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
-    return len(different) == 1 or (
-        len(different) == 2 and different[1] == different[0] + 1
-        and a[different[0]] == b[different[1]] and a[different[1]] == b[different[0]]
-    )
-
-
 def is_tariff_change(normalized: str) -> bool:
     # Typos alone are not a route: require both action and subject close together.
     for clause in re.split(r"[.!?;]", normalized):
@@ -108,8 +84,8 @@ def is_tariff_change(normalized: str) -> bool:
         for i, word in enumerate(words):
             if word in {"сменили", "поменяли", "заменили", "переключили"}:
                 continue
-            if any(_one_edit(word, verb) for verb in _TARIFF_VERBS) and any(
-                _one_edit(noun, tariff) for noun in words[i+1:i+5] for tariff in _TARIFF_NOUNS
+            if any(token_cost(word, verb) is not None for verb in _TARIFF_VERBS) and any(
+                token_cost(noun, tariff) is not None for noun in words[i+1:i+5] for tariff in _TARIFF_NOUNS
             ):
                 return True
     return False

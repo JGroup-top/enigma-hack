@@ -115,7 +115,7 @@ class BillingRulesTests(unittest.TestCase):
         self.assertEqual(event['buttons'][0]['service_id'], 1740)
         self.assertIn('SMS', event['text'])
         self.assertEqual(p, before)
-        self.assertNotIn('buttons', respond(b, 'service', 'Отключи все услуги'))
+        self.assertTrue(all(x['kind'] == 'reply' for x in respond(b, 'service', 'Отключи все услуги')['buttons']))
         p['available_services'][2]['can_activate'] = False
         self.assertNotIn('buttons', respond(Billing(p), 'service', 'Подключить 3 ГБ'))
 

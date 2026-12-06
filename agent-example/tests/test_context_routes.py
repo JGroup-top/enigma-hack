@@ -294,5 +294,52 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_mixed_service_actions_never_get_a_service_button(self):
         with patch.object(agent, "stand", AsyncMock(return_value=self.melody_profile())) as stand:
             answer = await self.ask("Подключи мелодию вместо гудка и отключи Гороскоп дня")
-        self.assertNotIn("buttons", answer)
+        self.assertIn("Возможно, вы имели в виду", answer["text"])
+        self.assertTrue(all(x["kind"] == "reply" and x["label"] == x["text"] for x in answer["buttons"]))
         stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
+
+    async def test_unseen_typos_in_action_and_service_name(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=self.melody_profile())) as stand:
+            answer = await self.ask("Давайте подклчюим млеодию вмесот гудка, пожалуйста")
+        self.assertIn("3,00 ₽", answer["text"])
+        self.assertEqual(answer["buttons"][0]["service_id"], 2101)
+        self.assertEqual(answer["buttons"][0]["action"], "activate")
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
+
+    async def test_low_confidence_service_asks_for_exact_reply_message(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=self.melody_profile())):
+            answer = await self.ask("Подключи милодея вместо гудка")
+            self.assertIn("Возможно, вы имели в виду", answer["text"])
+            choice = answer["buttons"][0]
+            self.assertEqual(choice, {"kind": "reply", "label": "Подключить «Мелодия вместо гудка»",
+                                      "text": "Подключить «Мелодия вместо гудка»"})
+            chosen = await self.ask(choice["text"])
+        self.assertEqual(chosen["buttons"][0]["service_id"], 2101)
+        self.assertEqual(chosen["buttons"][0]["kind"], "service")
+
+    async def test_fuzzy_packages_never_change_number(self):
+        with patch.object(agent, "stand", AsyncMock(return_value=profile())):
+            wrong = await self.ask("Подключи 30гб")
+            right = await self.ask("Подключи 3гб")
+        self.assertTrue(all(b["kind"] == "reply" for b in wrong["buttons"]))
+        self.assertEqual(right["buttons"][0]["service_id"], 1740)
+
+    def test_sliding_window_is_relative_and_does_not_cross_sentences(self):
+        from ai_support.fuzzy import token_cost, window_cost
+        self.assertEqual(window_cost("давай млеодию вмесот гудка пожалуйста", "мелодию вместо гудка"), 2)
+        self.assertIsNone(window_cost("мелодию. вместо гудка", "мелодию вместо гудка"))
+        self.assertIsNone(window_cost("30 ГБ", "3 ГБ"))
+        self.assertIsNone(token_cost("да", "не"))
+
+    async def test_unlisted_catalogue_name_is_matched_from_profile(self):
+        snapshot = profile()
+        snapshot["available_services"].append({
+            "id": 113, "name": "Музыкальный архив", "price_rub": 4,
+            "period": "в сутки", "conditions": "Условия из профиля",
+            "is_active": False, "can_activate": True, "can_deactivate": False,
+        })
+        with patch.object(agent, "stand", AsyncMock(return_value=snapshot)):
+            event = await self.ask("Подключи музыкальныи архви")
+        self.assertIn("Музыкальный архив", event["text"])
+        self.assertIn("4,00 ₽", event["text"])
+        self.assertEqual(event["buttons"][0]["service_id"], 113)

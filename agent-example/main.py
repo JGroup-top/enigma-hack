@@ -145,9 +145,9 @@ async def handle(msg: ChatIn, token: str):
     elif PAYMENT.search(normalized) or money == "payment_status":
         intent, fields = "payment_status", ()
     elif AMBIGUOUS_MONEY.fullmatch(normalized) or money == "money_clarify":
-        yield {"type": "message", "text": "Вы хотите проверить пополнение или узнать, за что списали деньги?",
-               "buttons": [{"kind": "reply", "label": "Пополнение", "text": "Проверьте пополнение"},
-                           {"kind": "reply", "label": "Списания", "text": "Покажите детализацию списаний"}]}
+        choices = ("Проверьте пополнение", "Покажите детализацию списаний")
+        yield {"type": "message", "text": "Возможно, вы имели в виду один из этих вариантов?",
+               "buttons": [{"kind": "reply", "label": q, "text": q} for q in choices]}
         return
     elif is_roaming_question(normalized, msg.history, local_route[0]):
         yield {"type": "status", "label": "Ищу условия роуминга в базе знаний…"}
