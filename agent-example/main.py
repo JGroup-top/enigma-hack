@@ -10,6 +10,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from ai_support.apn_help import apn_answer, apn_help_reply, is_apn_question
+from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_reply
+from ai_support.charge_explanation import charge_for_reply, explain_charge
+from ai_support.money_questions import explicit_money_route
+from ai_support.roaming import is_roaming_question, roaming_answer
+from ai_support.support_scope import detect_support_scope, off_topic_reply
+from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, normalize
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
@@ -64,7 +71,7 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
 
 # Классы из files/intents.md. Остальные намерения пока не подключены.
 BILLING_ROUTES = {
-    1: ("internet", ()), 2: ("facts", ("tariff",)), 4: ("charges", ()),
+    1: ("internet", ()), 2: ("facts", ("tariff",)), 4: ("charges", ()), 5: ("payment_status", ()),
     7: ("internet", ()), 9: ("service", ()), 12: ("facts", ("date",)),
     13: ("facts", ("packs",)), 14: ("service", ()), 15: ("facts", ("balance",)),
 }
@@ -90,7 +97,8 @@ async def select_route(msg: ChatIn, local_route):
 
 
 async def handle(msg: ChatIn, token: str):
-    local_route = route(msg.message)
+    normalized = normalize(msg.message)
+    local_route = route(normalized)
     yield {"type": "status", "label": "Проверяю запрос…"}
     if local_route[0] == "number":
         yield respond(None, "number", msg.message)
@@ -99,14 +107,46 @@ async def handle(msg: ChatIn, token: str):
         async for event in internet_demo_events(llm if INTERNET_DEMO_MODE == "model" else None):
             yield event
         return
-    intent, fields = await select_route(msg, local_route)
+
+    configured = gigachat is not None or bool(LLM_BASE_URL and LLM_MODEL)
+    scope = detect_support_scope(normalized, local_route[0])
+    if scope == "off_topic":
+        yield {"type": "message", "text": await off_topic_reply(llm if configured else None)}
+        return
+
+    money = explicit_money_route(normalized, local_route[0])
+    if local_route[0] == "handoff":
+        intent, fields = local_route
+    elif re.search(r"\b(?:смен\w*|помен\w*)\b[^.!?]{0,40}\bтариф\w*\b", normalized):
+        yield {"type": "handoff", "intent": "tariff_change", "question": msg.message, "checked": [],
+               "summary": "Абонент хочет сменить тариф. Тариф не менялся."}
+        return
+    elif PAYMENT.search(normalized) or money == "payment_status":
+        intent, fields = "payment_status", ()
+    elif AMBIGUOUS_MONEY.fullmatch(normalized) or money == "money_clarify":
+        yield {"type": "message", "text": "Вы хотите проверить пополнение или узнать, за что списали деньги?",
+               "buttons": [{"kind": "reply", "label": "Пополнение", "text": "Проверьте пополнение"},
+                           {"kind": "reply", "label": "Списания", "text": "Покажите детализацию списаний"}]}
+        return
+    elif is_roaming_question(normalized, msg.history, local_route[0]):
+        yield {"type": "status", "label": "Ищу условия роуминга в базе знаний…"}
+        yield {"type": "message", "text": await roaming_answer(normalized, token, stand)}
+        return
+    elif is_apn_question(normalized, local_route[0]):
+        yield {"type": "status", "label": "Ищу настройки APN в базе знаний…"}
+        yield {"type": "message", "text": await apn_help_reply(normalized, token, stand)}
+        return
+    else:
+        intent, fields = followup(normalized, msg.history) or await select_route(msg, local_route)
+
     if intent == "clarify":
         yield respond(None, intent, msg.message)
         return
     if intent == "handoff":
         yield {"type": "handoff", "intent": str(next(iter(fields))) if fields else "operator_request",
                "question": msg.message, "checked": [],
-               "summary": "Вопрос требует оператора; действие не выполнялось."}
+               "summary": "Запрос требует рассмотрения оператором. Агент не проверял операции и не менял услуги."
+                          if not fields else "Вопрос вне возможностей агента. Действия не выполнялись."}
         return
     if intent == "unsupported":
         yield {"type": "message", "text": "Этот вопрос пока не могу обработать. Уточните, что нужно проверить по тарифу, балансу или интернету."}
@@ -116,11 +156,30 @@ async def handle(msg: ChatIn, token: str):
     if not isinstance(profile, dict) or not isinstance(profile.get("billing"), dict):
         raise ValueError("Invalid billing profile")
     billing = Billing(profile)
+    if intent == "payment_status":
+        yield billing.payment_status()
+        return
     links = {"regional": "https://whitelist.motivtelecom.ru/"}
     cooldown_url = safe_url(os.getenv("MOTIV_COOLDOWN_URL"), STAND_URL)
     if cooldown_url:
         links["cooldown"] = cooldown_url
-    yield respond(billing, intent, msg.message, fields, links)
+    reply = respond(billing, intent, normalized, fields, links)
+    if intent == "internet" and billing.diagnosis() == "apn":
+        yield {"type": "status", "label": "Ищу настройки APN в базе знаний…"}
+        answer = await apn_answer(normalized, token, stand)
+        if answer:
+            reply = {**reply, "text": f"По биллингу ограничений не найдено. {answer}"}
+    if configured:
+        topup = unpaid_topup_for_reply(intent, billing, reply)
+        charge = charge_for_reply(reply) if intent == "charges" else None
+        if topup is not None:
+            yield {"type": "status", "label": "Формулирую ответ…"}
+            reply = await explain_billing_reply(reply, topup, llm)
+        elif charge is not None:
+            explanation = await explain_charge(charge, llm)
+            if explanation:
+                yield {"type": "message", "text": explanation}
+    yield reply
 
 
 async def llm(messages: list[dict]) -> str:

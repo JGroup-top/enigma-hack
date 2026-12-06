@@ -1,5 +1,6 @@
 """Чистые правила МОТИВ: вход — профиль, выход — события чата. Нет запросов и действий."""
 from datetime import date as calendar_date
+from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import re
 from urllib.parse import urlsplit
@@ -43,6 +44,23 @@ def code(value):
 def text(value):
     # Данные отображаются в интерфейсе; не вставляем из профиля Markdown-ссылки.
     return re.sub(r"[\[\]<>*\x00-\x1f]", "", str(value)).strip() if value is not None else ""
+
+
+def payment_date(value):
+    cleaned = text(value)
+    if not cleaned:
+        return None
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+        return parsed.replace(tzinfo=None)
+    except ValueError:
+        pass
+    for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(cleaned, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def message(content, buttons=()):
@@ -217,6 +235,8 @@ class Billing:
         if "tariff" in fields:
             rows.append(("Тариф", text(plan)))
             rows.append(("Абонплата", rub(self.abon) if self.abon is not None else ""))
+        if "fee" in fields:
+            rows.append(("Абонплата", rub(self.abon) if self.abon is not None else ""))
         if "balance" in fields:
             rows.append(("Баланс", rub(self.balance) if self.balance is not None else ""))
         if "date" in fields:
@@ -294,7 +314,28 @@ class Billing:
         return card("Операции из детализации", rows, [button for _, button in choices.values()])
 
 
+    def payment_status(self):
+        recent = []
+        for item in records(self.billing.get("payment")):
+            amount = next((v for key in ("amount_rub", "sum", "amount", "paymentSum", "paymentAmount", "price")
+                           if (v := number(item.get(key))) is not None and v > 0), None)
+            dated = next((d for key in ("date", "datetime", "dateTime", "paymentDate", "payment_date",
+                                        "payDate", "created_at", "createdAt", "paid_at", "paidAt")
+                          if (d := payment_date(item.get(key))) is not None), None)
+            if amount is not None and dated is not None:
+                recent.append((dated, amount))
+        if not recent:
+            return message("В истории биллинга пока нет платежа с суммой и датой. "
+                           "Это не означает, что платёж отклонён. Если вы только что оплатили, "
+                           "проверьте статус на странице оплаты и обновите профиль чуть позже.")
+        dated, amount = max(recent, key=lambda entry: entry[0])
+        date_label = dated.strftime("%d.%m.%Y %H:%M" if dated.time() != datetime.min.time() else "%d.%m.%Y")
+        return message(f"Последнее пополнение в биллинге: **{rub(amount)}**, {date_label}. "
+                       "Это запись из истории. Если вы спрашиваете про новый платёж, "
+                       "сверьте сумму и время с чеком или проверьте статус по ссылке на оплату.")
+
 CHARGE_DATE = re.compile(r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})(?!\d)")
+
 
 
 def charge_date(value):
@@ -309,6 +350,7 @@ def charge_date(value):
         return calendar_date.fromisoformat(raw).isoformat()
     except ValueError:
         return None
+
 
 
 def service_request(bill, message_text):

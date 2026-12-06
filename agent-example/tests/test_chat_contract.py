@@ -247,10 +247,12 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                     stand.reset_mock()
                     stand.return_value = profile(**fixture)
                     result = events(await self.post("Не работает интернет"))
-                    self.assertEqual([e["type"] for e in result], ["status", "status", "message"])
+                    self.assertEqual([e["type"] for e in result], ["status"] * (3 if fragment == "APN" else 2) + ["message"])
                     self.assertIn(fragment, result[-1]["text"])
                     self.assertEqual(result[-1]["buttons"][0]["kind"], button)
-                    stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+                    self.assertEqual(stand.await_args_list[0].args, ("GET", "/profile", "Bearer subscriber-1"))
+                    self.assertEqual([call.args[:2] for call in stand.await_args_list],
+                                     [("GET", "/profile")] + ([("GET", "/kb/search")] if fragment == "APN" else []))
             classifier.assert_not_awaited()
 
     async def test_operator_and_invalid_profile(self):
