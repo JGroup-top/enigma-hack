@@ -96,18 +96,12 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_social_fallback_without_provider(self):
         with patch.object(agent, "gigachat", None), patch.object(agent, "LLM_BASE_URL", ""), \
                 patch.object(agent, "stand", AsyncMock()) as stand, \
-                patch.object(agent, "classify", AsyncMock()) as classify, \
-                patch.object(agent, "llm", AsyncMock()) as llm:
-            hi = await self.ask("Привет!")
-            how = await self.ask("Привет, как у вас дела?")
-            who = await self.ask("Кто ты?")
-        self.assertIn("Чем могу помочь?", hi["text"])
-        self.assertIn("Чем могу помочь с услугами Мотива?", how["text"])
-        self.assertNotIn("у вас как дела", how["text"].lower())
-        self.assertIn("агент поддержки Мотива", who["text"])
+                patch.object(agent, "classify", AsyncMock()) as classify:
+            for phrase in ("Йоу че как", "Привет как дела", "Привет", "чд"):
+                self.assertEqual((await self.ask(phrase))["text"],
+                                 "Здравствуйте! Я агент Мотива. Чем я могу вам помочь?")
         stand.assert_not_awaited()
         classify.assert_not_awaited()
-        llm.assert_not_awaited()
 
     async def test_reject_unverified_model_content(self):
         llm = AsyncMock(return_value="Недостоверный ответ. [Детали](https://example.invalid/)")
@@ -135,36 +129,28 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(model.history, [{"role": "user", "content": "тариф"}])
 
-    async def test_social_model_answers_without_billing_or_raw_chat(self):
-        llm = AsyncMock(side_effect=[
-            "Добрый день! Я виртуальный помощник Мотива.",
-            "У меня всё замечательно, спасибо!",
-            "Всегда пожалуйста!",
-        ])
+    async def test_social_model_classifies_without_billing_and_returns_fixed_welcome(self):
+        llm = AsyncMock(side_effect=["wellbeing", "wellbeing", "greeting", "wellbeing", "wellbeing"])
+        phrases = ("Йоу че как", "Привет как дела", "Привет", "чд", "Как у тебя денёк проходит?")
         with patch.object(agent, "gigachat", object()), \
                 patch.object(agent, "llm", llm), \
                 patch.object(agent, "stand", AsyncMock()) as stand, \
                 patch.object(agent, "classify", AsyncMock()) as classify:
-            hi = await self.ask("Приветик")
-            how = await self.ask("Ну, как настроение?", as_history("приватная реплика", "ответ"))
-            thanks = await self.ask("Спасибо за помощь")
-        for reply, wording in ((hi, "Добрый день"), (how, "всё замечательно"), (thanks, "Всегда пожалуйста!")):
-            self.assertIn(wording, reply["text"])
-            ending = "Чем могу помочь?" if reply is hi else "Чем могу помочь с услугами Мотива?"
-            self.assertTrue(reply["text"].endswith(ending))
-        self.assertNotIn("!.", how["text"])
+            for phrase in phrases:
+                reply = await self.ask(phrase, as_history("приватная реплика", "ответ"))
+                self.assertEqual(reply["text"], "Здравствуйте! Я агент Мотива. Чем я могу вам помочь?")
         self.assertNotIn("приватная реплика", str(llm.call_args_list))
-        self.assertNotIn("Ну, как настроение?", str(llm.call_args_list))
-        self.assertEqual(llm.await_count, 3)
+        self.assertIn("как у тебя денек проходит?", str(llm.call_args_list))
+        self.assertEqual(llm.await_count, len(phrases))
         stand.assert_not_awaited()
         classify.assert_not_awaited()
 
-    async def test_social_model_failure_or_offtopic_sentence_falls_back(self):
-        llm = AsyncMock(side_effect=[RuntimeError("test failure"), "А у вас как дела?"])
+    async def test_social_model_failure_or_invalid_label_uses_fixed_fallback(self):
+        llm = AsyncMock(side_effect=[RuntimeError("test failure"), "А у вас как дела?", "support"])
         with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", llm):
-            for _ in range(2):
+            for _ in range(3):
                 reply = await self.ask("Как дела?")
-                self.assertEqual(reply["text"], "Всё отлично, спасибо! Чем могу помочь с услугами Мотива?")
+                self.assertEqual(reply["text"], "Здравствуйте! Я агент Мотива. Чем я могу вам помочь?")
 
     async def test_greeting_with_billing_question_does_not_use_social_model(self):
         with patch.object(agent, "gigachat", object()), \

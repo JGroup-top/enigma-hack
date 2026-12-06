@@ -15,7 +15,7 @@ from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_rep
 from ai_support.charge_explanation import charge_for_reply, explain_charge
 from ai_support.money_questions import explicit_money_route
 from ai_support.roaming import is_roaming_question, roaming_answer
-from ai_support.social import friendly_reply, social_topic
+from ai_support.social import REPLIES as SOCIAL_REPLIES, classify_social
 from ai_support.support_scope import detect_support_scope, off_topic_reply
 from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, normalize
 from billing_rules import Billing, respond, route, safe_url
@@ -119,10 +119,6 @@ async def handle(msg: ChatIn, token: str):
         yield respond(None, "number", msg.message)
         return
     configured = gigachat is not None or bool(LLM_BASE_URL and LLM_MODEL)
-    social = social_topic(normalized)
-    if social is not None:
-        yield {"type": "message", "text": await friendly_reply(social, llm if configured else None)}
-        return
     if msg.message.strip().casefold() == "/demo-internet" and INTERNET_DEMO_MODE in {"fixture", "model"}:
         async for event in internet_demo_events(llm if INTERNET_DEMO_MODE == "model" else None):
             yield event
@@ -156,7 +152,13 @@ async def handle(msg: ChatIn, token: str):
         yield {"type": "message", "text": await apn_help_reply(normalized, token, stand)}
         return
     else:
-        intent, fields = followup(normalized, msg.history) or await select_route(msg, local_route)
+        contextual = followup(normalized, msg.history)
+        if contextual is None and local_route[0] == "clarify":
+            social = await classify_social(normalized, llm if configured else None)
+            if social is not None:
+                yield {"type": "message", "text": SOCIAL_REPLIES[social]}
+                return
+        intent, fields = contextual or await select_route(msg, local_route)
 
     if intent == "clarify":
         yield respond(None, intent, msg.message)
