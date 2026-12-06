@@ -215,7 +215,7 @@ async def run():
                     await ask("11 other number denied", headers, "Какой балнс у +7 900 000 00 01?",
                               lambda e, _: "только номера" in shown(e))
                     await ask("11 tariff change handed off", headers, "Смени мне тариф",
-                              lambda e, _: e.get("intent") == "tariff_change")
+                              lambda e, _: any(b.get("intent") == "tariff_change" for b in e.get("buttons", [])))
             await asyncio.gather(*(subscriber(i) for i in NS))
 
             await ask("invalid session read", {"Authorization": "Bearer invalid-qa"}, "Баланс",

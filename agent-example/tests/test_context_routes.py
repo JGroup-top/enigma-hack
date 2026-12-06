@@ -194,3 +194,69 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["text"].startswith("До свидания!"))
         llm.assert_awaited_once()
         classify.assert_not_awaited()
+
+    async def test_screenshot_feedback_is_acknowledged_without_escalation(self):
+        llm = AsyncMock(return_value="clarify")
+        with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", llm), \
+                patch.object(agent, "classify", AsyncMock()) as classify, \
+                patch.object(agent, "stand", AsyncMock()) as stand:
+            answer = await self.ask("ты чмо")
+        self.assertIn("Расскажите, что не получилось", answer["text"])
+        self.assertNotIn("buttons", answer)
+        llm.assert_awaited_once()
+        classify.assert_not_awaited()
+        stand.assert_not_awaited()
+
+    async def test_screenshot_tariff_typos_offer_help_not_automatic_handoff(self):
+        with patch.object(agent, "stand", AsyncMock()) as stand, \
+                patch.object(agent, "classify", AsyncMock()) as classify:
+            for phrase in ("Хочу поменчть таиф", "Смени мне тариф", "Хочу перейти на другой тариф"):
+                answer = await self.ask(phrase)
+                self.assertIn("Хотите сменить тариф", answer["text"])
+                self.assertEqual(answer["type"], "message")
+                self.assertEqual(answer["buttons"][0]["kind"], "reply")
+                self.assertEqual(answer["buttons"][1]["intent"], "tariff_change")
+        stand.assert_not_awaited()
+        classify.assert_not_awaited()
+
+    async def test_uncertain_classifier_gives_model_read_only_control(self):
+        from classifier import Classification
+        llm = AsyncMock(return_value="balance")
+        with patch.object(agent, "gigachat", object()), patch.object(agent, "llm", llm), \
+                patch.object(agent, "classify", AsyncMock(return_value=Classification(15, "handoff", 0.30))) as classifier, \
+                patch.object(agent, "stand", AsyncMock(return_value=profile(balances=("127",)))) as stand:
+            event = await self.ask("На счету вообще что-нибудь есть?")
+        self.assertEqual(event["rows"], [{"label": "Баланс", "value": "127,00 ₽"}])
+        classifier.assert_awaited_once()
+        llm.assert_awaited_once()
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer test")
+
+    async def test_uncertain_model_cannot_choose_arbitrary_action(self):
+        from classifier import FALLBACK
+        with patch.object(agent, "gigachat", object()), \
+                patch.object(agent, "llm", AsyncMock(return_value="reset")) as llm, \
+                patch.object(agent, "classify", AsyncMock(return_value=FALLBACK)), \
+                patch.object(agent, "stand", AsyncMock()) as stand:
+            event = await self.ask("Что у меня там по счету?")
+        self.assertIn("Что хотите проверить?", event["text"])
+        self.assertTrue(all(b["kind"] == "reply" for b in event["buttons"]))
+        llm.assert_awaited_once()
+        stand.assert_not_awaited()
+
+    async def test_ai_fallback_offers_tariff_choice_without_mutation(self):
+        from classifier import FALLBACK
+        with patch.object(agent, "gigachat", object()), \
+                patch.object(agent, "llm", AsyncMock(return_value="tariff_change")) as llm, \
+                patch.object(agent, "classify", AsyncMock(return_value=FALLBACK)), \
+                patch.object(agent, "stand", AsyncMock()) as stand:
+            reply = await self.ask("Хочу, чтобы связь обходилась дешевле")
+        self.assertIn("Хотите сменить тариф", reply["text"])
+        self.assertEqual(reply["type"], "message")
+        self.assertEqual(reply["buttons"][1]["kind"], "handoff")
+        llm.assert_awaited_once()
+        stand.assert_not_awaited()
+
+    def test_past_and_negated_tariff_messages_are_not_change_requests(self):
+        from context_routes import is_tariff_change, normalize
+        for phrase in ("Не хочу менять тариф", "Не надо поменять тариф", "Почему поменяли тариф?"):
+            self.assertFalse(is_tariff_change(normalize(phrase)), phrase)

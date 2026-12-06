@@ -72,3 +72,42 @@ def followup(message, history):
     if DATE.fullmatch(message) and "tariff" in fields and "\nТариф:" in reply:
         return "facts", ("date",)
     return None
+
+
+_TARIFF_VERBS = ("сменить", "смени", "поменять", "поменяй", "заменить", "замени", "переключить", "переключи")
+_TARIFF_NOUNS = ("тариф", "тарифа", "тарифом", "тарифный")
+_PAST_TARIFF = re.compile(r"\b(?:почему|за что)\b[^.!?]{0,40}\b(?:сменили|поменяли|заменили|переключили|изменился|поменялся)\b")
+
+
+def _one_edit(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if len(a) > len(b):
+        a, b = b, a
+    if len(b) - len(a) > 1:
+        return False
+    if len(a) != len(b):
+        return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
+    different = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+    return len(different) == 1 or (
+        len(different) == 2 and different[1] == different[0] + 1
+        and a[different[0]] == b[different[1]] and a[different[1]] == b[different[0]]
+    )
+
+
+def is_tariff_change(normalized: str) -> bool:
+    # Typos alone are not a route: require both action and subject close together.
+    for clause in re.split(r"[.!?;]", normalized):
+        if _PAST_TARIFF.search(clause) or re.search(r"\bне (?:хочу|надо|нужно|меняйте|меняй)\b", clause):
+            continue
+        if re.search(r"\b(?:перейти на|хочу|выбрать)\s+(?:другой|новый)\s+тариф\b", clause):
+            return True
+        words = re.findall(r"[а-я]+", clause)
+        for i, word in enumerate(words):
+            if word in {"сменили", "поменяли", "заменили", "переключили"}:
+                continue
+            if any(_one_edit(word, verb) for verb in _TARIFF_VERBS) and any(
+                _one_edit(noun, tariff) for noun in words[i+1:i+5] for tariff in _TARIFF_NOUNS
+            ):
+                return True
+    return False

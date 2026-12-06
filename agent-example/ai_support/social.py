@@ -14,6 +14,9 @@ _SOCIAL = (
     ("greeting", re.compile(rf"{_GREET}[?!. ]*")),
     ("thanks", re.compile(r"(?:спасибо(?: большое| за помощь)?|спс|большое спасибо|благодарю(?: вас)?)[?!. ]*")),
     ("apology", re.compile(r"(?:извините(?: пожалуйста)?|извини|прошу прощения|простите(?: пожалуйста)?)[?!. ]*")),
+    ("frustration", re.compile(
+        r"(?:ты|вы)\s+(?:вообще |просто |что[, ]+)?(?:чмо|тупой|тупая|дурак|идиот|бесполезный|бесполезная)[?!. ]*"
+        r"|(?:плохой ответ|ответ не помог|это не помогло|ты не помог|вы не помогли|бесполезно)[?!. ]*")),
     ("farewell", re.compile(r"(?:до свидания|до встречи|пока|всего доброго|хорошего дня|спасибо[, ]+до свидания)[?!. ]*")),
 )
 
@@ -26,6 +29,7 @@ REPLIES = {
     "greeting": WELCOME,
     "thanks": "Пожалуйста! Могу ещё чем-нибудь помочь по услугам Мотива?",
     "apology": "Всё в порядке! Чем могу помочь с услугами Мотива?",
+    "frustration": "Давайте попробуем по-другому. Расскажите, что не получилось, и я помогу разобраться.",
     "farewell": "До свидания! Если понадобится помощь с услугами Мотива, обращайтесь.",
 }
 
@@ -54,7 +58,7 @@ async def classify_social(normalized: str, model: Callable[[list[dict]], Awaitab
                 f"Классифицируй реплику для поддержки Мотива. Верни ровно одну метку: {_LABELS}. "
                 "greeting — только приветствие, в том числе «йоу»; wellbeing — вопрос о делах или настроении ассистента, в том числе «чд», «чё как»; "
                 "identity — вопрос об ассистенте; thanks — благодарность; apology — извинение; "
-                "farewell — прощание; social — понятная короткая светская реплика без запроса. "
+                "farewell — прощание; frustration — недовольство ответом, оскорбление или резкая реакция без запроса; social — понятная короткая светская реплика без запроса. "
                 "clarify — непонятные слова, мемы без контекста (например «абоба»), бессвязные фразы, "
                 "одиночные числа или просьба помочь без указания темы. Если сомневаешься, верни clarify. "
                 "support — только понятный запрос про услуги связи. Не отвечай текстом. "
@@ -68,6 +72,8 @@ async def classify_social(normalized: str, model: Callable[[list[dict]], Awaitab
     label = answer.strip().lower() if isinstance(answer, str) else ""
     if label == "clarify" or label in REPLIES:
         logger.info("Social classification: accepted label %s", label)
+        if fallback == "frustration":
+            return fallback
         if label == "social" and fallback is None and len(cleaned.split()) == 1:
             return "clarify"
         return label

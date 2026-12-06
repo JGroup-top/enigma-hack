@@ -417,7 +417,7 @@ def respond(bill, intent, question, fields=(), links=None):
     if intent == "number":
         return message("Могу показать данные только номера, с которого вы вошли. Номер писать не нужно.")
     if intent == "clarify":
-        return message("Не совсем понял запрос. Что хотите проверить?", [
+        return message("Давайте разберёмся. Что хотите проверить?", [
             {"kind": "reply", "label": "Интернет", "text": "Не работает интернет"},
             {"kind": "reply", "label": "Баланс", "text": "Проверить баланс"},
             {"kind": "reply", "label": "Списания", "text": "Почему списали деньги?"}])

@@ -1,6 +1,7 @@
 """MOTIV chat entry point: SSE routing and read-only billing."""
 import asyncio
 import json
+import math
 import os
 import re
 
@@ -15,9 +16,10 @@ from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_rep
 from ai_support.charge_explanation import charge_for_reply, explain_charge
 from ai_support.money_questions import explicit_money_route
 from ai_support.roaming import is_roaming_question, roaming_answer
+from ai_support.route_fallback import model_route
 from ai_support.social import REPLIES as SOCIAL_REPLIES, classify_social
 from ai_support.support_scope import detect_support_scope, off_topic_reply
-from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, normalize
+from context_routes import AMBIGUOUS_MONEY, PAYMENT, followup, is_tariff_change, normalize
 from billing_rules import Billing, respond, route, safe_url
 from classifier import classify
 from gigachat_client import GigaChatClient
@@ -92,23 +94,29 @@ BILLING_ROUTES = {
 }
 
 
-async def select_route(msg: ChatIn, local_route):
-    # Явное правило важнее вероятностной метки: один класс модели, например,
-    # не может представить запрос сразу баланса, тарифа и остатков.
+async def select_route(msg: ChatIn, local_route, call_model=None):
+    # Explicit, deterministic routes take precedence. Low classifier confidence
+    # is not permission to guess a billing action or create an operator ticket.
     if local_route[0] != "clarify":
         return local_route
     if not os.getenv("ENGINE_URL", "").strip():
-        return local_route
+        return await model_route(msg.message, call_model)
     try:
         threshold = float(os.getenv("ENGINE_THRESHOLD", "0"))
+        if not math.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError("Invalid threshold")
     except ValueError:
-        return "clarify", ()
+        return await model_route(msg.message, call_model)
+    threshold = max(threshold, 0.60)
     prediction = await classify(msg.message, msg.history, threshold=threshold)
+    if prediction.confidence < threshold or prediction.decision == "clarify" or prediction.intent_id == 0:
+        return await model_route(msg.message, call_model)
     if prediction.decision == "handoff":
         return "offer_handoff", (prediction.intent_id,)
-    if prediction.decision != "self" or prediction.intent_id == 0:
-        return "clarify", ()
-    return BILLING_ROUTES.get(prediction.intent_id, ("unsupported", ()))
+    route_result = BILLING_ROUTES.get(prediction.intent_id)
+    if route_result:
+        return route_result
+    return await model_route(msg.message, call_model) if call_model else ("unsupported", ())
 
 
 async def handle(msg: ChatIn, token: str):
@@ -132,10 +140,8 @@ async def handle(msg: ChatIn, token: str):
     money = explicit_money_route(normalized, local_route[0])
     if local_route[0] == "handoff":
         intent, fields = local_route
-    elif re.search(r"\b(?:смен\w*|помен\w*)\b[^.!?]{0,40}\bтариф\w*\b", normalized):
-        yield {"type": "handoff", "intent": "tariff_change", "question": msg.message, "checked": [],
-               "summary": "Абонент хочет сменить тариф. Тариф не менялся."}
-        return
+    elif is_tariff_change(normalized):
+        intent, fields = "tariff_change", ()
     elif PAYMENT.search(normalized) or money == "payment_status":
         intent, fields = "payment_status", ()
     elif AMBIGUOUS_MONEY.fullmatch(normalized) or money == "money_clarify":
@@ -161,8 +167,19 @@ async def handle(msg: ChatIn, token: str):
             if social == "clarify":
                 yield respond(None, "clarify", msg.message)
                 return
-        intent, fields = contextual or await select_route(msg, local_route)
+        intent, fields = contextual or await select_route(msg, local_route, llm if configured else None)
 
+    if intent == "tariff_change":
+        yield {
+            "type": "message",
+            "text": "Хотите сменить тариф. В этом чате я не могу его поменять, но могу показать ваш текущий тариф или позвать оператора, чтобы он помог со сменой.",
+            "buttons": [
+                {"kind": "reply", "label": "Мой тариф", "text": "Какой у меня тариф?"},
+                {"kind": "handoff", "label": "Позвать оператора", "intent": "tariff_change",
+                 "question": msg.message, "summary": "Абонент хочет сменить тариф. Тариф не менялся."},
+            ],
+        }
+        return
     if intent == "clarify":
         yield respond(None, intent, msg.message)
         return
