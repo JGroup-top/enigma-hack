@@ -170,3 +170,27 @@ class ContextRouteTests(unittest.IsolatedAsyncioTestCase):
             reply = await self.ask("Помогите, пожалуйста")
         self.assertIn("Что хотите проверить?", reply["text"])
         self.assertEqual(len(reply["buttons"]), 3)
+
+    async def test_noise_never_enters_billing_classifier_or_handoff(self):
+        llm = AsyncMock(side_effect=["clarify", "support", RuntimeError("model unavailable"), "social"])
+        with patch.object(agent, "gigachat", object()), \
+                patch.object(agent, "llm", llm), \
+                patch.object(agent, "classify", AsyncMock()) as classify, \
+                patch.object(agent, "stand", AsyncMock()) as stand:
+            for phrase in ("52", "42", "???", "абоба", "пум пам", "фывапр", "бубуз"):
+                reply = await self.ask(phrase)
+                self.assertIn("Что хотите проверить?", reply["text"])
+                self.assertTrue(all(b["kind"] == "reply" for b in reply["buttons"]))
+        self.assertEqual(llm.await_count, 4)
+        classify.assert_not_awaited()
+        stand.assert_not_awaited()
+
+    async def test_farewell_uses_language_model_type_and_fixed_reply(self):
+        llm = AsyncMock(return_value="farewell")
+        with patch.object(agent, "gigachat", object()), \
+                patch.object(agent, "llm", llm), \
+                patch.object(agent, "classify", AsyncMock()) as classify:
+            reply = await self.ask("Ну ладно, бывайте")
+        self.assertTrue(reply["text"].startswith("До свидания!"))
+        llm.assert_awaited_once()
+        classify.assert_not_awaited()

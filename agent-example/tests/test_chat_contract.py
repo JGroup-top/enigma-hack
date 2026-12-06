@@ -187,7 +187,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                 with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
                     agent, "classify", return_value=classification
                 ), patch.object(agent, "stand", new_callable=AsyncMock) as stand:
-                    result = events(await self.post("Вопрос"))[-1]
+                    result = events(await self.post("Вопрос по договору"))[-1]
                     stand.assert_not_awaited()
                 if text is not None:
                     self.assertEqual(result["type"], "message")

@@ -155,8 +155,11 @@ async def handle(msg: ChatIn, token: str):
         contextual = followup(normalized, msg.history)
         if contextual is None and local_route[0] == "clarify":
             social = await classify_social(normalized, llm if configured else None)
-            if social is not None:
+            if social in SOCIAL_REPLIES:
                 yield {"type": "message", "text": SOCIAL_REPLIES[social]}
+                return
+            if social == "clarify":
+                yield respond(None, "clarify", msg.message)
                 return
         intent, fields = contextual or await select_route(msg, local_route)
 
