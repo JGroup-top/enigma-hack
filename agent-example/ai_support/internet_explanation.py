@@ -1,14 +1,12 @@
 """Validate model wording before presenting confirmed billing facts."""
-import asyncio
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
-import logging
 import re
 
 from billing_rules import rub
 
+from .wording import request_verified_wording
 
-logger = logging.getLogger("uvicorn.error")
 PACKAGE_CLAUSE = (r"(?:ваш )?(?:пакет (?:мобильного )?интернета|интернет-пакет"
                   r"|(?:(?:доступный|мобильный) )?(?:интернет-)?трафик) "
                   r"(?:закончился|исчерпан|израсходован)")
@@ -35,15 +33,6 @@ PLACEHOLDER = re.compile(r"\{(BALANCE|FEE|TOPUP)\}", re.IGNORECASE)
 FACTS = "Факты: «Пакет интернета исчерпан. Абонентская плата не списалась». "
 
 
-def validate_wording(answer: object, pattern: re.Pattern[str]) -> str | None:
-    if not isinstance(answer, str):
-        return None
-    text = answer.strip()
-    if pattern.fullmatch(text):
-        return text.removesuffix(".") + "."
-    return None
-
-
 async def verified_text(
     call_model: Callable[[list[dict]], Awaitable[str]],
     instructions: str,
@@ -53,17 +42,7 @@ async def verified_text(
         {"role": "system", "content": "Ты редактор коротких сообщений. Перефразируй факты без выводов и пояснений."},
         {"role": "user", "content": FACTS + instructions},
     ]
-    try:
-        answer = await asyncio.wait_for(call_model(prompt), timeout=5)
-    except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError, ImportError) as error:
-        logger.info("Internet explanation: fallback after model error (%s)", type(error).__name__)
-        return None
-    wording = validate_wording(answer, pattern)
-    if wording is not None:
-        logger.info("Internet explanation: verified model explanation")
-    else:
-        logger.info("Internet explanation: fallback after response validation")
-    return wording
+    return await request_verified_wording(call_model, prompt, pattern, log_context="Internet explanation")
 
 
 async def explain_unpaid(call_model: Callable[[list[dict]], Awaitable[str]]) -> str | None:

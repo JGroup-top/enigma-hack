@@ -1,9 +1,13 @@
 """Select the configured language-model provider and send completion requests."""
+import logging
 import os
 
 import httpx
 
 from .gigachat_client import GigaChatClient
+
+
+logger = logging.getLogger("uvicorn.error")
 
 
 class LanguageModel:
@@ -37,10 +41,14 @@ class LanguageModel:
 
     async def complete(self, messages: list[dict]) -> str:
         if self.gigachat is not None:
-            return await self.gigachat.complete(self.model_name or "GigaChat-2", messages)
+            answer = await self.gigachat.complete(self.model_name or "GigaChat-2", messages)
+            logger.info("Language model completion received: provider=gigachat")
+            return answer
         if not self.configured:
             raise RuntimeError("Модель не настроена: задайте LLM_BASE_URL, LLM_API_KEY и LLM_MODEL в .env")
-        return await self._complete_openai(messages)
+        answer = await self._complete_openai(messages)
+        logger.info("Language model completion received: provider=openai-compatible")
+        return answer
 
     async def _complete_openai(self, messages: list[dict]) -> str:
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}

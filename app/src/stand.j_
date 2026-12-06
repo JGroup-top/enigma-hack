@@ -21,6 +21,8 @@ export class StandError extends Error {
 }
 
 let session = load();
+let sessionRevision = 0;
+let refreshRequest = null;
 
 function load() {
   try {
@@ -69,32 +71,63 @@ async function tokenRequest(params) {
 
 export async function login(msisdn, password) {
   const t = await tokenRequest({ grant_type: 'password', username: msisdn, password });
+  sessionRevision += 1;
   save({ access_token: t.access_token, refresh_token: t.refresh_token, msisdn: msisdnFromJwt(t.access_token) });
   return session;
 }
 
 export function logout() {
+  sessionRevision += 1;
   save(null);
   if (new URLSearchParams(window.location.search).get('token')) window.location.search = '';
 }
 
-async function refresh() {
-  if (!session || !session.refresh_token) throw new StandError(401, { message: 'Сессия истекла, войдите заново' });
-  const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: session.refresh_token });
-  save({ ...session, access_token: t.access_token, refresh_token: t.refresh_token });
+function expiredSession(revision) {
+  if (sessionRevision === revision) logout();
+  return new StandError(401, { message: 'Сессия истекла, войдите заново' });
+}
+
+async function renewSession(expired, revision) {
+  if (!expired.refresh_token) throw expiredSession(revision);
+  let token;
+  try {
+    token = await tokenRequest({ grant_type: 'refresh_token', refresh_token: expired.refresh_token });
+  } catch (e) {
+    if (e.status === 401 || (e.status === 400 && e.code === 10110)) throw expiredSession(revision);
+    throw e;
+  }
+  if (sessionRevision !== revision) throw expiredSession(revision);
+  save({ ...expired, access_token: token.access_token, refresh_token: token.refresh_token });
+}
+
+async function refresh(expired, revision) {
+  if (sessionRevision !== revision || !session) throw expiredSession(revision);
+  if (session !== expired) return;
+  if (refreshRequest?.revision === revision) return refreshRequest.promise;
+  const promise = renewSession(expired, revision);
+  refreshRequest = { revision, promise };
+  try {
+    await promise;
+  } finally {
+    if (refreshRequest?.promise === promise) refreshRequest = null;
+  }
 }
 
 async function call(path, { method = 'GET', body, query } = {}, retried = false) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
+  const requestedSession = session;
+  const revision = sessionRevision;
   const qs = query ? '?' + new URLSearchParams(query).toString() : '';
   const r = await fetch(`${STAND_URL}${path}${qs}`, {
     method,
-    headers: { Authorization: `Bearer ${session.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    headers: { Authorization: `Bearer ${requestedSession.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && data.code === 10121 && !retried) {
-    await refresh();
+  if (r.status === 401 && data.code === 10121) {
+    if (retried) throw expiredSession(revision);
+    await refresh(requestedSession, revision);
+    if (sessionRevision !== revision) throw expiredSession(revision);
     return call(path, { method, body, query }, true);
   }
   if (!r.ok) throw new StandError(r.status, data);

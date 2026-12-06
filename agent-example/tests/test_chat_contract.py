@@ -37,9 +37,9 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(self.client.aclose)
 
-    async def post(self, text="Баланс?", authorization="Bearer subscriber-1"):
+    async def post(self, text="Баланс?", authorization="Bearer subscriber-1", *, history=None):
         return await self.client.post(
-            "/chat", headers={"Authorization": authorization}, json={"message": text, "history": []}
+            "/chat", headers={"Authorization": authorization}, json={"message": text, "history": history or []}
         )
 
     async def test_missing_or_malformed_authorization_never_reads_billing(self):
@@ -302,7 +302,9 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mixed_weather_and_charges_uses_billing_route(self):
         bill_profile = profile()
-        bill_profile["detalization"] = {"operations": [{"name": "Абонплата", "price": "313"}]}
+        bill_profile["detalization"] = {"operations": [
+            {"name": "Абонплата", "price": "313"}, {"name": "Звонок", "price": "15"},
+        ]}
         with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
             agent, "model", SimpleNamespace(configured=True)
         ), patch.object(
@@ -316,10 +318,217 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], "card")
         self.assertIn("313,00 ₽", json.dumps(result, ensure_ascii=False))
 
+    async def test_explicit_charge_question_explains_matched_operation_and_keeps_card(self):
+        question = "Почему списали 15,00 ₽?"
+        bill_profile = profile()
+        bill_profile["detalization"] = {"operations": [
+            {"name": "Гороскоп дня", "price": "15", "date": "2026-12-01", "service_id": 2102},
+            {"name": "Абонплата", "price": "500", "date": "2026-11-20"},
+        ]}
+        wording = "По детализации {DATE} списали {AMOUNT} за операцию «{OPERATION}»."
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "model", SimpleNamespace(configured=True)
+        ), patch.object(
+            agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.79))
+        ) as dot, patch.object(agent, "stand", AsyncMock(return_value=bill_profile)) as stand, patch.object(
+            agent, "llm", AsyncMock(return_value=wording)
+        ) as llm:
+            stream = events(await self.post(question))
+        dot.assert_not_awaited()
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+        llm.assert_awaited_once()
+        prompt = json.dumps(llm.await_args.args[0], ensure_ascii=False)
+        for value in ("Гороскоп дня", "15,00", "2026-12-01", "subscriber-1"):
+            self.assertNotIn(value, prompt)
+        self.assertEqual(stream[-2], {
+            "type": "message",
+            "text": "По детализации 2026-12-01 списали 15,00 ₽ за операцию «Гороскоп дня».",
+        })
+        self.assertEqual(stream[-1], agent.Billing(bill_profile).charges(question))
+        self.assertEqual(stream[-1]["buttons"][0]["service_id"], 2102)
+
+    async def test_charge_explanation_preserves_billing_card_when_model_is_unusable(self):
+        question = "Почему списали 15,00 ₽?"
+        bill_profile = profile()
+        bill_profile["detalization"] = {"operations": [{"name": "SMS", "price": "15"}]}
+        for model in (AsyncMock(return_value="Списали 200 ₽ за «{OPERATION}»."),
+                      AsyncMock(return_value="{DATE} списали {AMOUNT} за «{OPERATION}»."),
+                      AsyncMock(side_effect=TimeoutError)):
+            with self.subTest(model=model), patch.object(
+                agent, "model", SimpleNamespace(configured=True)
+            ), patch.object(agent, "stand", AsyncMock(return_value=bill_profile)), patch.object(agent, "llm", model):
+                stream = events(await self.post(question))
+            model.assert_awaited_once()
+            self.assertEqual([event["type"] for event in stream], ["status", "status", "status", "card"])
+            self.assertEqual(stream[-1], agent.Billing(bill_profile).charges(question))
+
+    async def test_charge_explanation_does_not_invent_date(self):
+        bill_profile = profile()
+        bill_profile["detalization"] = {"operations": [{"name": "SMS", "price": "15"}]}
+        with patch.object(agent, "model", SimpleNamespace(configured=True)), patch.object(
+            agent, "stand", AsyncMock(return_value=bill_profile)
+        ), patch.object(
+            agent, "llm", AsyncMock(return_value="Списано {AMOUNT} за «{OPERATION}».")
+        ) as llm:
+            stream = events(await self.post("Почему списали деньги?"))
+        self.assertNotIn("{DATE}", json.dumps(llm.await_args.args[0], ensure_ascii=False))
+        self.assertEqual(stream[-2]["text"], "Списано 15,00 ₽ за «SMS».")
+
+    async def test_repeated_charges_are_explained_without_guessing_count_or_dates(self):
+        question = "Почему списали 15,00 ₽?"
+        bill_profile = profile()
+        bill_profile["detalization"] = {"operations": [
+            {"name": "Гороскоп дня", "price": "15", "date": date, "service_id": 2102}
+            for date in ("2026-12-04T03:00:00", "2026-12-03T03:00:00")
+        ]}
+        wording = "По детализации несколько раз сняли по {AMOUNT} за одну и ту же операцию «{OPERATION}»."
+        with patch.object(agent, "model", SimpleNamespace(configured=True)), patch.object(
+            agent, "stand", AsyncMock(return_value=bill_profile)
+        ), patch.object(agent, "llm", AsyncMock(return_value=wording)) as llm:
+            stream = events(await self.post(question))
+        llm.assert_awaited_once()
+        prompt = json.dumps(llm.await_args.args[0], ensure_ascii=False)
+        for value in ("{DATE}", "Гороскоп дня", "15,00", "2026-12-04"):
+            self.assertNotIn(value, prompt)
+        self.assertEqual(stream[-2]["text"],
+                         "По детализации несколько раз сняли по 15,00 ₽ за одну и ту же операцию «Гороскоп дня».")
+        self.assertEqual(stream[-1], agent.Billing(bill_profile).charges(question))
+
+    async def test_charge_dispute_preserves_operator_route(self):
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "model", SimpleNamespace(configured=True)
+        ), patch.object(
+            agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.9))
+        ) as dot, patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(
+            agent, "llm", new_callable=AsyncMock
+        ) as llm:
+            result = events(await self.post("Почему списали деньги? Я хочу оспорить списание."))[-1]
+        dot.assert_not_awaited()
+        stand.assert_not_awaited()
+        llm.assert_not_awaited()
+        self.assertEqual(result["type"], "handoff")
+
+    async def test_vague_money_questions_offer_targeted_clarification(self):
+        for question in ("Куда делись деньги?", "Деньги ушли, а пакет не появился"):
+            with self.subTest(question=question), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+                agent, "model", SimpleNamespace(configured=True)
+            ), patch.object(
+                agent, "classify", AsyncMock(return_value=Classification(4, "handoff", 0.43))
+            ) as dot, patch.object(agent, "stand", new_callable=AsyncMock) as stand, patch.object(
+                agent, "llm", new_callable=AsyncMock
+            ) as llm:
+                result = events(await self.post(question))[-1]
+            dot.assert_not_awaited()
+            stand.assert_not_awaited()
+            llm.assert_not_awaited()
+            self.assertIn("или проверить пополнение?", result["text"])
+            self.assertEqual([button["label"] for button in result["buttons"]], ["Списания", "Пополнение"])
+
+    async def test_money_clarification_buttons_read_the_corresponding_profile_records(self):
+        bill_profile = profile()
+        bill_profile["billing"]["payment"] = [{"sum": "100", "date": "2026-12-01", "type": "payment"}]
+        bill_profile["detalization"] = {"operations": [{"name": "SMS", "price": "15"}]}
+        buttons = events(await self.post("Куда делись деньги?"))[-1]["buttons"]
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "stand", AsyncMock(return_value=bill_profile)
+        ) as stand, patch.object(agent, "classify", new_callable=AsyncMock) as dot:
+            charges, payments = [events(await self.post(button["text"]))[-1] for button in buttons]
+        dot.assert_not_awaited()
+        self.assertEqual(stand.await_count, 2)
+        self.assertTrue(all(call.args == ("GET", "/profile", "Bearer subscriber-1")
+                            for call in stand.await_args_list))
+        self.assertEqual(charges["title"], "Операции из детализации")
+        self.assertEqual(payments["title"], "Пополнения в профиле")
+        self.assertEqual(payments["rows"], [{"label": "2026-12-01", "value": "100,00 ₽"}])
+
+    async def test_uncertain_money_uses_model_topic_cue_without_sending_message_or_amount(self):
+        question = "Списание 15 ₽ непонятное, что это было?"
+        bill_profile = profile()
+        bill_profile["detalization"] = {"operations": [
+            {"name": "SMS", "price": "15"}, {"name": "Звонок", "price": "15"},
+        ]}
+        for answer, expected_type in [("charges", "card"), ("payment_status", "message")]:
+            with self.subTest(answer=answer), patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+                agent, "model", SimpleNamespace(configured=True)
+            ), patch.object(
+                agent, "classify", AsyncMock(return_value=Classification(4, "clarify", 0.43))
+            ), patch.object(agent, "llm", AsyncMock(return_value=answer)) as llm, patch.object(
+                agent, "stand", AsyncMock(return_value=bill_profile)
+            ) as stand:
+                result = events(await self.post(question))[-1]
+            llm.assert_awaited_once()
+            prompt = llm.await_args.args[0]
+            self.assertNotIn(question, json.dumps(prompt, ensure_ascii=False))
+            self.assertNotIn("15", json.dumps(prompt, ensure_ascii=False))
+            self.assertEqual(result["type"], expected_type)
+            self.assertEqual(stand.await_count, int(answer == "charges"))
+
+    async def test_missing_payment_and_refund_remain_different_routes(self):
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "stand", AsyncMock(return_value=profile())
+        ) as stand, patch.object(agent, "classify", new_callable=AsyncMock) as dot:
+            missing = events(await self.post("Пополнение не зачислилось"))[-1]
+            refund = events(await self.post("Верните ошибочный платёж"))[-1]
+        dot.assert_not_awaited()
+        stand.assert_awaited_once_with("GET", "/profile", "Bearer subscriber-1")
+        self.assertIn("нет записей о пополнениях", missing["text"])
+        self.assertEqual(refund["type"], "handoff")
+
+    async def test_roaming_followup_uses_history_and_country_specific_kb_excerpt(self):
+        history = [
+            {"role": "user", "content": "Как работает роуминг?"},
+            {"role": "assistant", "content": "Для какой страны нужны условия связи?"},
+        ]
+        kb = {"results": [
+            {"title": "Роуминг", "text": "В Грузии действуют отдельные условия."},
+            {"title": "Роуминг", "text": "В Турции доступность интернета зависит от сети партнёра."},
+        ]}
+        with patch.dict(os.environ, {"ENGINE_URL": "http://engine"}), patch.object(
+            agent, "stand", AsyncMock(return_value=kb)
+        ) as stand, patch.object(agent, "classify", new_callable=AsyncMock) as dot, patch.object(
+            agent, "llm", new_callable=AsyncMock
+        ) as llm:
+            result = events(await self.post("А в Турции?", history=history))[-1]
+        stand.assert_awaited_once_with(
+            "GET", "/kb/search", "Bearer subscriber-1", params={"q": "роуминг Турция", "limit": 5},
+        )
+        dot.assert_not_awaited()
+        llm.assert_not_awaited()
+        self.assertIn("роуминге в Турции", result["text"])
+        self.assertIn("сети партнёра", result["text"])
+        self.assertNotIn("Грузии", result["text"])
+
+    async def test_roaming_followup_keeps_topic_when_kb_is_generic_or_unavailable(self):
+        history = [{"role": "user", "content": "Что с роумингом за границей?"}]
+        for response, wording in [
+            ({"results": [{"title": "Роуминг", "text": "Стоимость зависит от тарифа."}]},
+             "нет подтверждённых условий"),
+            (httpx.ReadTimeout("stand timeout"), "не удалось проверить"),
+        ]:
+            with self.subTest(response=response), patch.object(
+                agent, "stand", AsyncMock(side_effect=[response])
+            ) as stand:
+                result = events(await self.post("А в Турции?", history=history))[-1]
+            stand.assert_awaited_once()
+            self.assertIn("роуминге в Турции", result["text"])
+            self.assertIn(wording, result["text"])
+
+    async def test_roaming_without_country_asks_and_stale_history_does_not_route(self):
+        history = [
+            {"role": "user", "content": "Как работает роуминг?"},
+            {"role": "user", "content": "Проверь баланс"},
+        ]
+        with patch.object(agent, "stand", new_callable=AsyncMock) as stand:
+            direct = events(await self.post("Как работает роуминг?"))[-1]
+            stale = events(await self.post("А в Турции?", history=history))[-1]
+        stand.assert_not_awaited()
+        self.assertIn("Для какой страны", direct["text"])
+        self.assertEqual(stale["text"], "Что хотите проверить?")
+
     async def test_classification_paths_do_not_read_unneeded_profile(self):
         cases = [
             (Classification(0, "clarify", 0.0), "Что хотите проверить?"),
-            (Classification(10, "self", 0.9), "Этот вопрос пока не могу обработать."),
+            (Classification(11, "self", 0.9), "Этот вопрос пока не могу обработать."),
             (Classification(4, "handoff", 0.9), None),
         ]
         for classification, text in cases:

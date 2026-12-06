@@ -9,13 +9,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from ai_support.apn_help import apn_answer, apn_help_reply, is_apn_question
+from ai_support.billing_followup import resolve_billing_followup
 from ai_support.billing_reply import explain_billing_reply, unpaid_topup_for_reply
+from ai_support.charge_explanation import asks_for_charge_details, charge_for_reply, explain_charge
 from ai_support.intent_fallback import resolve_uncertain_intent
 from ai_support.internet_demo import internet_demo_events
 from ai_support.model import LanguageModel
+from ai_support.money_questions import DISPUTE, explicit_money_route, money_clarification, resolve_uncertain_money
+from ai_support.payment_reply import payment_history_reply
+from ai_support.roaming import is_roaming_question, roaming_answer
 from ai_support.support_scope import detect_support_scope, off_topic_reply
 from billing_rules import Billing, respond, route, safe_url
-from classifier import classify
+from classifier import FALLBACK, classify
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
 # Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
@@ -46,16 +52,33 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
 # Классы из files/intents.md. Остальные намерения пока не подключены.
 BILLING_ROUTES = {
     1: ("internet", ()), 2: ("facts", ("tariff",)), 4: ("charges", ()),
-    7: ("internet", ()), 9: ("service", ()), 12: ("facts", ("date",)),
+    5: ("payment_status", ()), 7: ("internet", ()), 9: ("service", ()), 10: ("roaming", ()), 12: ("facts", ("date",)),
     13: ("facts", ("packs",)), 14: ("service", ()), 15: ("facts", ("balance",)),
 }
 FALLBACK_INTENTS = {"internet": 1, "balance": 15}
 
 
 async def select_route(msg: ChatIn, local_route):
+    if local_route[0] in {"charges", "handoff"} and DISPUTE.search(msg.message):
+        return "handoff", ()
+    money_route = explicit_money_route(msg.message, local_route[0])
+    if money_route is not None:
+        return money_route, ()
     # Явные сценарии биллинга, для которых у модели нет отдельной метки.
     if local_route[0] in {"topup", "available", "apn_failed"}:
         return local_route
+    if local_route[0] == "charges" and asks_for_charge_details(msg.message):
+        return local_route
+    if is_apn_question(msg.message, local_route[0]):
+        return "apn_help", ()
+    if is_roaming_question(msg.message, msg.history, local_route[0]):
+        return "roaming", ()
+    if local_route[0] == "clarify":
+        followup = await resolve_billing_followup(msg.message, msg.history, llm if model.configured else None)
+        if followup == "tariff_price":
+            return "facts", ("tariff",)
+        if followup == "clarify":
+            return "clarify", ()
     if not os.getenv("ENGINE_URL", "").strip():
         return local_route
     try:
@@ -66,6 +89,12 @@ async def select_route(msg: ChatIn, local_route):
     if prediction.decision == "handoff":
         return "handoff", (prediction.intent_id,)
     if prediction.decision != "self" or prediction.intent_id == 0:
+        if prediction.intent_id in {0, 4, 5}:
+            money_route = await resolve_uncertain_money(
+                msg.message, local_route[0], llm if model.configured and prediction is not FALLBACK else None,
+            )
+            if money_route is not None:
+                return money_route, ()
         intent = await resolve_uncertain_intent(
             prediction, local_route[0], msg.message, llm if model.configured else None,
         )
@@ -86,6 +115,15 @@ async def handle(msg: ChatIn, token: str):
         yield {"type": "message", "text": await off_topic_reply(llm if model.configured else None)}
         return
     intent, fields = local_route if scope == "mixed" else await select_route(msg, local_route)
+    if intent == "money_clarify":
+        yield money_clarification()
+        return
+    if intent == "roaming":
+        yield {"type": "message", "text": await roaming_answer(msg.message, token, stand)}
+        return
+    if intent == "apn_help":
+        yield {"type": "message", "text": await apn_help_reply(msg.message, token, stand)}
+        return
     if intent == "clarify":
         yield respond(None, intent, msg.message)
         return
@@ -104,15 +142,29 @@ async def handle(msg: ChatIn, token: str):
     yield {"type": "status", "label": "Проверяю данные биллинга…"}
     profile = await stand("GET", "/profile", token)
     billing = Billing(profile)
+    if intent == "payment_status":
+        yield payment_history_reply(billing)
+        return
     links = {"regional": "https://whitelist.motivtelecom.ru/"}
     cooldown_url = safe_url(os.getenv("MOTIV_COOLDOWN_URL"), STAND_URL)
     if cooldown_url:
         links["cooldown"] = cooldown_url
     result = respond(billing, intent, msg.message, fields, links)
+    if intent == "internet" and billing.diagnosis() == "apn":
+        yield {"type": "status", "label": "Ищу настройки APN в базе знаний…"}
+        instructions = await apn_answer(msg.message, token, stand)
+        if instructions is not None:
+            result = {**result, "text": f"По биллингу ограничений не найдено. {instructions}"}
     topup = unpaid_topup_for_reply(intent, billing, result) if model.configured else None
+    charge = charge_for_reply(result) if model.configured and intent == "charges" else None
     if topup is not None:
         yield {"type": "status", "label": "Формулирую ответ…"}
         result = await explain_billing_reply(result, topup, llm)
+    elif charge is not None:
+        yield {"type": "status", "label": "Формулирую ответ…"}
+        explanation = await explain_charge(charge, llm)
+        if explanation is not None:
+            yield {"type": "message", "text": explanation}
     yield result
 
 
